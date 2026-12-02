@@ -10,7 +10,9 @@ import {
   Maximize2,
   Minimize2,
   X,
+  Code2,
 } from 'lucide-react'
+import { bundleMultiFileProject } from '../../lib/reactPreviewBundler'
 
 /**
  * Standard Error Boundary for Catching React Rendering Errors in PreviewCanvas
@@ -230,6 +232,7 @@ export const PreviewCanvas = ({
   css = '',
   js = '',
   code,
+  files = null,
   prompt = 'AI-Generated Modern Landing Page',
   initialDevice = 'desktop',
   className = '',
@@ -246,10 +249,16 @@ export const PreviewCanvas = ({
   const rawCss = code?.css ?? css
   const rawJs = code?.js ?? js
 
-  const srcDocBundle = useMemo(
-    () => buildSrcDocBundle({ rawHtml, rawCss, rawJs, prompt }),
-    [rawHtml, rawCss, rawJs, prompt]
-  )
+  const { srcDocBundle, compilationError } = useMemo(() => {
+    if (files && Object.keys(files).length > 0) {
+      const bundled = bundleMultiFileProject(files)
+      return { srcDocBundle: bundled.srcDoc, compilationError: bundled.error }
+    }
+    return {
+      srcDocBundle: buildSrcDocBundle({ rawHtml, rawCss, rawJs, prompt }),
+      compilationError: null,
+    }
+  }, [files, rawHtml, rawCss, rawJs, prompt])
 
   // Notify parent on device change if listener provided
   const handleDeviceSwitch = (newDevice) => {
@@ -414,6 +423,17 @@ export const PreviewCanvas = ({
             </button>
           </div>
         </div>
+
+        {/* Compilation Error Banner (if Babel syntax error detected) */}
+        {compilationError && (
+          <div className="w-full flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-rose-950/60 border border-rose-500/40 text-rose-300 text-xs animate-fadeIn shadow-lg">
+            <div className="flex items-center gap-2 truncate">
+              <AlertTriangle className="w-4 h-4 flex-shrink-0 text-rose-400" />
+              <span className="font-semibold text-rose-200">Compilation Error ({compilationError.file}):</span>
+              <span className="truncate">{compilationError.message}</span>
+            </div>
+          </div>
+        )}
 
         {/* Runtime Error Banner (if script error detected) */}
         {runtimeError && (

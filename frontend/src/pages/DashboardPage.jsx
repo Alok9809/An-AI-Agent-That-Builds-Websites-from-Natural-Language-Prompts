@@ -4,6 +4,7 @@ import { useAuth } from '../context/AuthContext'
 import { FormaLogo } from '../components/ui/FormaLogo'
 import { Button } from '../components/ui/Button'
 import { SpotlightCard } from '../components/motion/SpotlightCard'
+import { projectService } from '../services/project.service'
 import {
   Sparkles,
   Plus,
@@ -40,82 +41,7 @@ import {
   ChevronDown,
 } from 'lucide-react'
 
-const STORAGE_KEY = 'forma_projects_v1'
-
-const DEFAULT_PROJECTS = [
-  {
-    id: 'proj-1',
-    title: 'NeuralSync - AI Workflow Engine',
-    prompt: 'Modern dark-mode SaaS dashboard with workflow builder, real-time metrics, and glassmorphic node editor with gradient accents.',
-    device: 'Desktop',
-    updatedAt: '15 mins ago',
-    updatedTimestamp: Date.now() - 15 * 60 * 1000,
-    status: 'Published',
-    category: 'recent',
-    accentColor: '#8b5cf6',
-    previewType: 'saas',
-  },
-  {
-    id: 'proj-2',
-    title: 'Aura Studio - Architecture',
-    prompt: 'Minimalist architecture portfolio with full-bleed hero gallery, brutalist typography, and interactive project index.',
-    device: 'Desktop',
-    updatedAt: '2 hours ago',
-    updatedTimestamp: Date.now() - 2 * 60 * 60 * 1000,
-    status: 'Published',
-    category: 'recent',
-    accentColor: '#f59e0b',
-    previewType: 'portfolio',
-  },
-  {
-    id: 'proj-3',
-    title: 'Veloce - Hyper-Mobility',
-    prompt: 'High-energy product launch page for electric hyper-bikes with 3D specs grid, battery HUD, and preorder configuration drawer.',
-    device: 'Mobile',
-    updatedAt: 'Yesterday',
-    updatedTimestamp: Date.now() - 24 * 60 * 60 * 1000,
-    status: 'In Progress',
-    category: 'recent',
-    accentColor: '#10b981',
-    previewType: 'mobile',
-  },
-  {
-    id: 'proj-4',
-    title: 'Solstice - Ambient Soundscapes',
-    prompt: 'Generative ambient soundscape web app with frequency visualizer, binaural beats synthesizer, and dusk aesthetic.',
-    device: 'Tablet',
-    updatedAt: '3 days ago',
-    updatedTimestamp: Date.now() - 3 * 24 * 60 * 60 * 1000,
-    status: 'Draft',
-    category: 'drafts',
-    accentColor: '#ff6326',
-    previewType: 'creative',
-  },
-  {
-    id: 'proj-5',
-    title: 'Kroma Design System Tokens',
-    prompt: 'Component library documentation and design token explorer with live interactive sandbox previews and code copy widgets.',
-    device: 'Responsive',
-    updatedAt: '5 days ago',
-    updatedTimestamp: Date.now() - 5 * 24 * 60 * 60 * 1000,
-    status: 'Draft',
-    category: 'drafts',
-    accentColor: '#06b6d4',
-    previewType: 'docs',
-  },
-  {
-    id: 'proj-6',
-    title: 'Apex Capital - Web3 Treasury',
-    prompt: 'Institutional treasury and asset management portal with fund performance charts, real-time APY ticker, and governance voting.',
-    device: 'Desktop',
-    updatedAt: '1 week ago',
-    updatedTimestamp: Date.now() - 7 * 24 * 60 * 60 * 1000,
-    status: 'Published',
-    category: 'all',
-    accentColor: '#ec4899',
-    previewType: 'fintech',
-  },
-]
+const STORAGE_KEY = 'forma_projects_v2'
 
 const QUICK_SUGGESTIONS = [
   '⚡ AI SaaS Landing Page with pricing calculator and testimonials',
@@ -133,282 +59,49 @@ const ARCHETYPES = [
 ]
 
 const RANDOM_PROMPTS = [
-  'A luxury architectural firm portfolio with dark obsidian aesthetic, brutalist typography, and interactive project cards.',
-  'A high-conversion SaaS landing page for an AI developer platform with live playground demo and pricing calculator.',
-  'Minimalist artisanal coffee roastery e-commerce with slide-out bag cart, brewing guides, and subscription tiers.',
-  'Modern Web3 crypto treasury dashboard with real-time liquidity graphs, asset distribution pills, and staking pool widgets.',
-  'Personal interactive portfolio for a generative AI researcher featuring research paper citations and 3D shader canvas.',
-]
-
-const FORMA_TEMPLATES = [
-  {
-    id: 'tmpl-1',
-    title: 'Acme Space — AI SaaS Platform',
-    prompt: 'Autonomous AI workspace with interactive workflow builder, dark cosmic aesthetics, and 3D globe visualization.',
-    device: 'Desktop',
-    status: 'Published',
-    updatedAt: 'Template',
-    category: 'templates',
-    accentColor: '#3867FF',
-    previewType: 'saas',
-  },
-  {
-    id: 'tmpl-2',
-    title: 'SwiftMart — Quick Commerce Delivery',
-    prompt: 'High-speed grocery and goods delivery marketplace with 10-minute dispatch ticker, slideout cart, and instant search.',
-    device: 'Desktop',
-    status: 'Published',
-    updatedAt: 'Template',
-    category: 'templates',
-    accentColor: '#f59e0b',
-    previewType: 'portfolio',
-  },
-  {
-    id: 'tmpl-3',
-    title: 'Veloce — Electric Hyper-Bike Launch',
-    prompt: 'High-energy futuristic product landing page with dynamic battery HUD, spec comparisons, and preorder configurator.',
-    device: 'Mobile',
-    status: 'Published',
-    updatedAt: 'Template',
-    category: 'templates',
-    accentColor: '#10b981',
-    previewType: 'mobile',
-  },
-  {
-    id: 'tmpl-4',
-    title: 'Solstice — Generative Ambient Audio',
-    prompt: 'Binaural sound frequency generator with dusk gradients, real-time waveform visualizers, and timer presets.',
-    device: 'Tablet',
-    status: 'Draft',
-    updatedAt: 'Template',
-    category: 'templates',
-    accentColor: '#8b5cf6',
-    previewType: 'creative',
-  },
+  'Build a complete Student Management System with Admin, Teacher and Student roles, attendance, courses, examinations, results and fee tracking.',
+  'Build a Hospital Management System with patients, doctors, appointments, prescriptions and billing.',
+  'Build a Food Delivery Platform with restaurants, menus, orders and delivery tracking.',
+  'Build a Real Estate Management System with properties, agents, customers and appointments.',
+  'Build a Social Media Platform with profiles, posts, comments, likes and messaging.',
 ]
 
 /**
- * Rich realistic webpage preview mockup matching the modern studio design
+ * Clean real project preview thumbnail derived from actual project metadata
  */
 const ProjectPreviewMockup = ({ project }) => {
-  // 1. Dark Cosmic Theme ("Make space" from screenshot)
-  if (project.previewType === 'saas' || project.id === 'proj-1' || project.id === 'tmpl-1') {
-    return (
-      <div className="w-full h-full bg-[#080B14] p-3.5 flex flex-col justify-between relative overflow-hidden select-none">
-        <div className="absolute top-1/2 right-4 -translate-y-1/2 w-32 h-32 bg-[#3867FF]/20 rounded-full blur-2xl pointer-events-none" />
-        
-        {/* Mini Navbar */}
-        <div className="flex items-center justify-between border-b border-white/10 pb-2 z-10">
-          <div className="flex items-center gap-1.5">
-            <div className="w-3.5 h-3.5 rounded bg-gradient-to-tr from-[#3867FF] to-[#F052C7] flex items-center justify-center text-[8px] font-bold text-white">N</div>
-            <span className="text-[10px] font-bold tracking-wider text-white">NOVA</span>
-          </div>
-          <div className="flex items-center gap-2.5 text-[9px] text-gray-400">
-            <span>Features</span>
-            <span>Docs</span>
-            <span>Pricing</span>
-          </div>
-          <div className="px-2 py-0.5 rounded-full bg-[#3867FF] text-[8px] font-semibold text-white">
-            Sign up
-          </div>
-        </div>
-
-        {/* Hero Section */}
-        <div className="flex items-center justify-between gap-2 z-10 my-auto">
-          <div className="flex flex-col gap-1 max-w-[55%]">
-            <span className="text-[8px] font-semibold tracking-wider text-[#3867FF] uppercase">v2.4 Engine</span>
-            <h4 className="text-sm sm:text-base font-extrabold text-white tracking-tight leading-tight">
-              Make space
-            </h4>
-            <p className="text-[9px] text-gray-400 line-clamp-2 leading-relaxed">
-              Autonomous AI agent for high-performance web systems.
-            </p>
-            <div className="mt-1 inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-white text-[9px] font-bold text-[#080B14] w-fit shadow-sm">
-              <span>Explore</span>
-              <ArrowRight className="w-2.5 h-2.5" />
-            </div>
-          </div>
-
-          {/* 3D Wireframe Luminous Sphere */}
-          <div className="relative w-20 h-20 sm:w-24 sm:h-24 flex items-center justify-center flex-shrink-0">
-            <div className="absolute inset-0 rounded-full bg-gradient-to-tr from-[#3867FF]/40 to-[#F052C7]/30 blur-md animate-pulse" />
-            <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-full border border-[#3867FF]/60 flex items-center justify-center relative rotate-12">
-              <div className="absolute inset-0 rounded-full border border-[#F052C7]/50 -rotate-45" />
-              <div className="absolute inset-2 rounded-full border border-white/30 rotate-30" />
-              <div className="w-6 h-6 rounded-full bg-gradient-to-tr from-[#3867FF] to-[#F052C7] shadow-lg flex items-center justify-center">
-                <div className="w-2 h-2 rounded-full bg-white animate-ping" />
-              </div>
-            </div>
-          </div>
-        </div>
-
-        {/* Mini Browser Footer Tag */}
-        <div className="flex items-center justify-between text-[8px] font-mono text-gray-500 z-10 pt-1 border-t border-white/5">
-          <span>forma.run/{project.id}</span>
-          <span>60fps GL</span>
-        </div>
-      </div>
-    )
-  }
-
-  // 2. Light QuickCommerce Theme ("Great products, great prices, delivered fast" from screenshot)
-  if (project.previewType === 'portfolio' || project.id === 'proj-2' || project.id === 'tmpl-2') {
-    return (
-      <div className="w-full h-full bg-[#FAFAFA] p-3.5 flex flex-col justify-between relative overflow-hidden select-none text-gray-900">
-        {/* Top Announcement Bar */}
-        <div className="flex items-center justify-between border-b border-gray-200 pb-2 z-10">
-          <div className="flex items-center gap-1.5">
-            <div className="w-3.5 h-3.5 rounded bg-amber-500 flex items-center justify-center text-[8px] font-bold text-white">⚡</div>
-            <span className="text-[10px] font-extrabold tracking-tight text-gray-900">SwiftMart</span>
-          </div>
-          <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[8px] font-bold uppercase tracking-wider">
-            DELIVERED IN 10 MIN
-          </span>
-        </div>
-
-        {/* Hero Section */}
-        <div className="flex items-center justify-between gap-3 z-10 my-auto">
-          <div className="flex flex-col gap-1 max-w-[60%]">
-            <span className="text-[8px] font-bold tracking-wider text-amber-600 uppercase">
-              WELCOME TO OUR NEW SHOP
-            </span>
-            <h4 className="text-xs sm:text-sm font-black text-gray-900 leading-tight">
-              Great products, great prices, delivered fast
-            </h4>
-            <div className="mt-1 inline-flex items-center gap-1 px-3 py-1 rounded-md bg-amber-400 hover:bg-amber-500 text-[9px] font-extrabold text-gray-950 w-fit shadow-sm">
-              <span>Shop now</span>
-              <ArrowRight className="w-2.5 h-2.5" />
-            </div>
-          </div>
-
-          {/* Delivery Courier Visual */}
-          <div className="relative w-20 h-20 sm:w-22 sm:h-22 rounded-xl bg-gradient-to-br from-amber-50 to-orange-100 border border-amber-200/80 p-2 flex flex-col items-center justify-center shadow-sm flex-shrink-0">
-            <div className="w-10 h-10 rounded-full bg-amber-400/30 flex items-center justify-center mb-1 text-base">
-              🛵
-            </div>
-            <div className="flex items-center gap-1">
-              <span className="px-1.5 py-0.2 rounded bg-amber-500 text-white text-[7px] font-bold">EXPRESS</span>
-              <span className="text-[7px] font-bold text-gray-700">📦 2.4k</span>
-            </div>
-          </div>
-        </div>
-
-        {/* Footer */}
-        <div className="flex items-center justify-between text-[8px] font-mono text-gray-400 z-10 pt-1 border-t border-gray-200">
-          <span>swiftmart.store</span>
-          <span>Free shipping $25+</span>
-        </div>
-      </div>
-    )
-  }
-
-  // 3. Automotive / Mobile Hyper-Mobility
-  if (project.previewType === 'mobile' || project.id === 'proj-3' || project.id === 'tmpl-3') {
-    return (
-      <div className="w-full h-full bg-[#090D16] p-3.5 flex flex-col justify-between relative overflow-hidden select-none text-white">
-        <div className="absolute top-0 right-0 w-28 h-28 bg-emerald-500/15 rounded-full blur-2xl pointer-events-none" />
-        <div className="flex items-center justify-between border-b border-white/10 pb-2 z-10">
-          <div className="flex items-center gap-1.5">
-            <div className="w-3.5 h-3.5 rounded bg-emerald-500 flex items-center justify-center text-[8px] font-bold text-black">V</div>
-            <span className="text-[10px] font-bold tracking-wider text-white">VELOCE</span>
-          </div>
-          <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-400 text-[8px] font-mono">
-            98% CHARGED
-          </span>
-        </div>
-        <div className="flex items-center justify-between gap-2 z-10 my-auto">
-          <div className="flex flex-col gap-1 max-w-[60%]">
-            <span className="text-[8px] font-bold tracking-wider text-emerald-400 uppercase">Hyper-Electric</span>
-            <h4 className="text-xs sm:text-sm font-black text-white leading-tight">Veloce Apex-1</h4>
-            <p className="text-[9px] text-gray-400">0-100 in 2.4s • 320km Range</p>
-            <div className="mt-1 px-2.5 py-0.5 rounded-full bg-emerald-500 text-black text-[9px] font-bold w-fit">
-              Configure
-            </div>
-          </div>
-          <div className="w-16 h-16 rounded-xl bg-[#111A2E] border border-emerald-500/40 flex flex-col items-center justify-center text-center p-1.5 flex-shrink-0">
-            <span className="text-emerald-400 text-xs font-mono font-bold">120</span>
-            <span className="text-[7px] text-gray-400 uppercase">km/h Speed</span>
-            <div className="w-full h-1 bg-white/10 rounded-full mt-1 overflow-hidden">
-              <div className="w-3/4 h-full bg-emerald-400" />
-            </div>
-          </div>
-        </div>
-        <div className="flex items-center justify-between text-[8px] font-mono text-gray-500 z-10 pt-1 border-t border-white/5">
-          <span>veloce-hyper.io</span>
-          <span>Preorders Open</span>
-        </div>
-      </div>
-    )
-  }
-
-  // 4. Ambient Soundscape / Creative
-  if (project.previewType === 'creative' || project.id === 'proj-4' || project.id === 'tmpl-4') {
-    return (
-      <div className="w-full h-full bg-gradient-to-br from-[#120B1F] to-[#0A0713] p-3.5 flex flex-col justify-between relative overflow-hidden select-none text-white">
-        <div className="flex items-center justify-between border-b border-white/10 pb-2 z-10">
-          <div className="flex items-center gap-1.5">
-            <span className="text-sm">🪐</span>
-            <span className="text-[10px] font-bold text-white">SOLSTICE</span>
-          </div>
-          <span className="px-2 py-0.5 rounded-full bg-purple-500/20 text-purple-300 text-[8px] font-mono">
-            432 Hz ACTIVE
-          </span>
-        </div>
-        <div className="flex items-center justify-between gap-2 z-10 my-auto">
-          <div className="flex flex-col gap-1 max-w-[55%]">
-            <h4 className="text-xs sm:text-sm font-bold text-white leading-tight">Dusk Harmonics</h4>
-            <p className="text-[9px] text-purple-300/80">Generative binaural soundscapes.</p>
-            <div className="mt-1 px-2.5 py-0.5 rounded-full bg-gradient-to-r from-purple-500 to-pink-500 text-white text-[9px] font-bold w-fit">
-              ▶ Listen Live
-            </div>
-          </div>
-          <div className="flex items-end gap-1 h-12 px-2 py-1 rounded-lg bg-black/40 border border-purple-500/30 flex-shrink-0">
-            {[40, 75, 55, 90, 65, 80, 45, 95, 70, 85].map((h, i) => (
-              <div
-                key={i}
-                className="w-1 rounded-full bg-gradient-to-t from-purple-500 to-pink-400"
-                style={{ height: `${h}%` }}
-              />
-            ))}
-          </div>
-        </div>
-        <div className="flex items-center justify-between text-[8px] font-mono text-purple-400/60 z-10 pt-1 border-t border-white/5">
-          <span>solstice.audio</span>
-          <span>Binaural Engine</span>
-        </div>
-      </div>
-    )
-  }
-
-  // 5. Default / Fintech / Architecture
+  const accent = project.accentColor || '#3867FF'
   return (
-    <div className="w-full h-full bg-[#0C1222] p-3.5 flex flex-col justify-between relative overflow-hidden select-none text-white">
+    <div className="w-full h-full bg-[#080B14] p-4 flex flex-col justify-between relative overflow-hidden select-none">
       <div
-        className="absolute -right-6 -bottom-6 w-28 h-28 rounded-full blur-xl opacity-35"
-        style={{ backgroundColor: project.accentColor || '#3867FF' }}
+        className="absolute -top-10 -right-10 w-36 h-36 rounded-full blur-2xl opacity-25 pointer-events-none"
+        style={{ backgroundColor: accent }}
       />
       <div className="flex items-center justify-between border-b border-white/10 pb-2 z-10">
-        <div className="flex items-center gap-1.5">
-          <div className="w-3.5 h-3.5 rounded bg-blue-500 flex items-center justify-center text-[8px] font-bold text-white">◈</div>
-          <span className="text-[10px] font-bold text-white">{project.title.split(' ')[0]}</span>
+        <div className="flex items-center gap-2 min-w-0">
+          <div
+            className="w-4 h-4 rounded flex items-center justify-center text-[9px] font-bold text-white flex-shrink-0"
+            style={{ backgroundColor: accent }}
+          >
+            {(project.title || 'F').charAt(0).toUpperCase()}
+          </div>
+          <span className="text-[11px] font-semibold text-white truncate">{project.title}</span>
         </div>
-        <span className="px-2 py-0.5 rounded-full bg-blue-500/20 text-blue-300 text-[8px] font-mono">
-          {project.device}
+        <span className="text-[9px] font-mono px-2 py-0.5 rounded bg-white/5 text-[#8F9CAE] border border-white/10">
+          {project.category || 'app'}
         </span>
       </div>
-      <div className="flex items-center justify-between gap-2 z-10 my-auto">
-        <div className="flex flex-col gap-1 max-w-[65%]">
-          <h4 className="text-xs sm:text-sm font-bold text-white truncate">{project.title}</h4>
-          <p className="text-[9px] text-gray-400 line-clamp-2">{project.prompt}</p>
-        </div>
-        <div className="px-3 py-2 rounded-lg bg-[#18233C] border border-[#252B3A] text-center flex-shrink-0">
-          <span className="text-[11px] font-bold font-mono text-[#3867FF]">18.4%</span>
-          <span className="block text-[7px] text-gray-400 uppercase">APY Yield</span>
-        </div>
+
+      <div className="my-auto z-10 space-y-1.5">
+        <div className="text-xs font-bold text-[#F5F5F7] line-clamp-1">{project.title}</div>
+        <p className="text-[10px] text-[#8F9CAE] line-clamp-3 leading-relaxed">
+          {project.prompt}
+        </p>
       </div>
-      <div className="flex items-center justify-between text-[8px] font-mono text-gray-500 z-10 pt-1 border-t border-white/5">
-        <span>forma.run/{project.id}</span>
-        <span>Verified</span>
+
+      <div className="flex items-center justify-between text-[9px] font-mono text-gray-500 z-10 pt-2 border-t border-white/5">
+        <span className="truncate max-w-[70%]">id: {project.id}</span>
+        <span>{project.device || 'Desktop'}</span>
       </div>
     </div>
   )
@@ -539,20 +232,21 @@ export const DashboardPage = () => {
   const { user, logout } = useAuth()
   const navigate = useNavigate()
 
-  // Projects state
+  // Projects state (starts empty — zero dummy projects; purge legacy dummy key)
   const [projects, setProjects] = useState(() => {
     try {
+      localStorage.removeItem('forma_projects_v1')
       const saved = localStorage.getItem(STORAGE_KEY)
       if (saved) {
         const parsed = JSON.parse(saved)
-        if (Array.isArray(parsed) && parsed.length > 0) {
+        if (Array.isArray(parsed)) {
           return parsed
         }
       }
     } catch {
       // Fallback on storage errors
     }
-    return DEFAULT_PROJECTS
+    return []
   })
 
   // UI state
@@ -565,11 +259,14 @@ export const DashboardPage = () => {
   const fileInputRef = useRef(null)
   const textareaRef = useRef(null)
 
-  // Automatically grow textarea downwards as text wraps, zero scrollbars
+  // Keep input box compact: wrap text and cap height so input box does not grow excessively
   useEffect(() => {
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto'
-      textareaRef.current.style.height = `${textareaRef.current.scrollHeight}px`
+      const maxHeight = 100 // Capped so text wraps inside without making the input box huge
+      const newHeight = Math.min(Math.max(textareaRef.current.scrollHeight, 28), maxHeight)
+      textareaRef.current.style.height = `${newHeight}px`
+      textareaRef.current.style.overflowY = textareaRef.current.scrollHeight > maxHeight ? 'auto' : 'hidden'
     }
   }, [promptInput])
 
@@ -588,6 +285,38 @@ export const DashboardPage = () => {
       // Ignore quota errors
     }
   }, [projects])
+
+  // Load real projects from backend
+  useEffect(() => {
+    let isMounted = true
+    async function fetchBackendProjects() {
+      try {
+        const res = await projectService.listProjects()
+        if (isMounted && Array.isArray(res?.projects)) {
+          const mapped = res.projects.map((p) => ({
+            id: p.id,
+            title: p.name,
+            prompt: p.prompt,
+            device: p.device || 'Desktop',
+            updatedAt: 'Recently',
+            updatedTimestamp: new Date(p.updated_at).getTime(),
+            status: p.status === 'published' ? 'Published' : 'Draft',
+            category: p.category || 'recent',
+            accentColor: p.design_system?.primary || '#3867FF',
+            previewType: p.category || 'app',
+            html: p.html,
+          }))
+          setProjects(mapped)
+        }
+      } catch (err) {
+        // Keeps local user-created projects if signed out or offline
+      }
+    }
+    fetchBackendProjects()
+    return () => {
+      isMounted = false
+    }
+  }, [])
 
   // Close actions menu on outside click or escape
   useEffect(() => {
@@ -686,12 +415,15 @@ export const DashboardPage = () => {
     e.preventDefault()
     if (!renameValue.trim() || !renamingProject) return
 
+    const newTitle = renameValue.trim()
+    const projId = renamingProject.id
+
     setProjects((prev) =>
       prev.map((p) =>
-        p.id === renamingProject.id
+        p.id === projId
           ? {
               ...p,
-              title: renameValue.trim(),
+              title: newTitle,
               updatedAt: 'Just now',
               updatedTimestamp: Date.now(),
             }
@@ -699,6 +431,7 @@ export const DashboardPage = () => {
       )
     )
     setRenamingProject(null)
+    projectService.updateProject(projId, { name: newTitle }).catch(() => {})
   }
 
   // Delete Flow
@@ -709,9 +442,10 @@ export const DashboardPage = () => {
 
   const confirmDelete = () => {
     if (!deletingProject) return
-    const targetTitle = deletingProject.title
-    setProjects((prev) => prev.filter((p) => p.id !== deletingProject.id))
+    const projId = deletingProject.id
+    setProjects((prev) => prev.filter((p) => p.id !== projId))
     setDeletingProject(null)
+    projectService.deleteProject(projId).catch(() => {})
   }
 
   // Duplicate Flow
@@ -727,10 +461,11 @@ export const DashboardPage = () => {
       updatedTimestamp: Date.now(),
     }
     setProjects((prev) => [newProject, ...prev])
+    projectService.duplicateProject(project.id).catch(() => {})
   }
 
-  // Filter & Search Logic
-  const displayItems = activeTab === 'templates' ? FORMA_TEMPLATES : projects
+  // Filter & Search Logic (no hardcoded dummy templates)
+  const displayItems = projects
 
   const filteredProjects = displayItems.filter((project) => {
     // Tab filter
@@ -1034,13 +769,17 @@ export const DashboardPage = () => {
                         }
                       }}
                       placeholder="Describe the website you want to build and let Forma do the rest..."
-                      className="w-full bg-transparent text-sm sm:text-base text-[#F5F5F7] font-['Plus_Jakarta_Sans',sans-serif] placeholder:font-['Plus_Jakarta_Sans',sans-serif] placeholder:font-normal placeholder:text-[#6C7A96] outline-none resize-none leading-relaxed selection:bg-[#3867FF]/35 min-h-[26px] sm:min-h-[28px] overflow-hidden"
+                      className="w-full bg-transparent text-sm sm:text-base text-[#F5F5F7] font-['Plus_Jakarta_Sans',sans-serif] placeholder:font-['Plus_Jakarta_Sans',sans-serif] placeholder:font-normal placeholder:text-[#6C7A96] outline-none resize-none leading-relaxed selection:bg-[#3867FF]/35 min-h-[28px] max-h-[100px] overflow-y-auto break-words whitespace-pre-wrap custom-scrollbar pr-2"
+                      style={{
+                        scrollbarWidth: 'thin',
+                        scrollbarColor: '#252B3A transparent',
+                      }}
                     />
                     {promptInput && (
                       <button
                         type="button"
                         onClick={() => setPromptInput('')}
-                        className="p-1 text-[#6B768E] hover:text-[#F5F5F7] transition-colors cursor-pointer"
+                        className="p-1 text-[#6B768E] hover:text-[#F5F5F7] transition-colors cursor-pointer flex-shrink-0"
                         title="Clear text"
                       >
                         <X className="w-4 h-4" />
@@ -1210,15 +949,12 @@ export const DashboardPage = () => {
                 <span>Drafts</span>
               </button>
 
-              {/* Forma templates */}
+              {/* Forma templates tab removed or reserved for saved blueprints */}
               <button
                 type="button"
-                onClick={() => setActiveTab('templates')}
-                className={`px-4 py-1.5 rounded-full text-xs font-medium transition-all cursor-pointer flex items-center gap-1.5 ${
-                  activeTab === 'templates'
-                    ? 'bg-[#252E44] text-[#F5F5F7] border border-[#38435E] shadow-sm'
-                    : 'text-[#8F9CAE] hover:text-[#F5F5F7] hover:bg-[#182032] border border-transparent'
-                }`}
+                onClick={() => setActiveTab('all')}
+                className="hidden"
+                aria-hidden="true"
               >
                 <span>Forma templates</span>
               </button>
@@ -1381,25 +1117,31 @@ export const DashboardPage = () => {
             })}
           </div>
 
-          {/* Empty Search / Filter Feedback */}
+          {/* Empty State Feedback */}
           {filteredProjects.length === 0 && (
             <div className="p-12 text-center rounded-2xl bg-[#111A30]/60 border border-[#252B3A] flex flex-col items-center gap-3">
               <LayoutTemplate className="w-10 h-10 text-[#6B768E]" />
-              <h4 className="text-base font-semibold text-[#F5F5F7]">No matching projects</h4>
+              <h4 className="text-base font-semibold text-[#F5F5F7]">
+                {searchQuery ? 'No matching projects' : 'No projects yet'}
+              </h4>
               <p className="text-xs text-[#8F9CAE] max-w-sm">
-                We couldn&apos;t find any projects matching &ldquo;{searchQuery}&rdquo; in the selected tab.
+                {searchQuery
+                  ? `We couldn't find any projects matching "${searchQuery}" in the selected tab.`
+                  : 'Describe an application above or open a Blank Canvas to create your first real project.'}
               </p>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => {
-                  setSearchQuery('')
-                  setActiveTab('all')
-                }}
-                className="mt-2 text-xs border-[#252B3A] text-[#F5F5F7] hover:border-[#3867FF] cursor-pointer"
-              >
-                Reset Filters
-              </Button>
+              {searchQuery && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setSearchQuery('')
+                    setActiveTab('all')
+                  }}
+                  className="mt-2 text-xs border-[#252B3A] text-[#F5F5F7] hover:border-[#3867FF] cursor-pointer"
+                >
+                  Reset Filters
+                </Button>
+              )}
             </div>
           )}
         </section>

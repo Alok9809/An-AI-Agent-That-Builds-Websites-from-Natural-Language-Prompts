@@ -64,6 +64,22 @@ class Settings(BaseSettings):
     SMTP_FROM_EMAIL: str = "noreply@forma.ai"
     SMTP_TLS: bool = True
 
+    # AI Provider Integration (Groq, Hugging Face, Google Gemini, OpenAI, Local OpenAI-compatible)
+    AI_PROVIDER: str = "auto"  # 'auto', 'groq', 'huggingface', 'gemini', 'openai', or 'local_llm'
+    GROQ_API_KEY: Optional[str] = None
+    GROQ_MODEL: str = "llama-3.3-70b-versatile"
+    HUGGINGFACE_API_KEY: Optional[str] = None
+    HF_TOKEN: Optional[str] = None
+    HUGGINGFACE_MODEL: str = "Qwen/Qwen2.5-Coder-32B-Instruct"
+    GEMINI_API_KEY: Optional[str] = None
+    GEMINI_MODEL: str = "gemini-3.8-flash"
+    OPENAI_API_KEY: Optional[str] = None
+    OPENAI_MODEL: str = "gpt-4o-mini"
+    LLM_BASE_URL: Optional[str] = None
+    LLM_LOCAL_MODEL: str = "qwen2.5-coder:14b"
+    AI_MAX_RETRIES: int = 2
+    AI_TIMEOUT_SECONDS: int = 60
+
     # Google OAuth
     GOOGLE_CLIENT_ID: Optional[str] = None
     GOOGLE_CLIENT_SECRET: Optional[str] = None
