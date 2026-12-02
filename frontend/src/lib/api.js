@@ -77,5 +77,11 @@ export const api = {
       method: 'PUT',
       body: body ? JSON.stringify(body) : undefined,
     }),
+  patch: (url, body, options) =>
+    request(url, {
+      ...options,
+      method: 'PATCH',
+      body: body ? JSON.stringify(body) : undefined,
+    }),
   delete: (url, options) => request(url, { ...options, method: 'DELETE' }),
 }

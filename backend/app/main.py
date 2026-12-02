@@ -2,6 +2,8 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.api.auth import router as auth_router
+from app.api.builder import builder_router, router as generations_router
+from app.api.projects import router as projects_router
 from app.core.config import settings
 from app.db.mongodb import db_manager
 
@@ -34,6 +36,9 @@ app.add_middleware(
 
 # Register Authentication Router
 app.include_router(auth_router)
+app.include_router(projects_router)
+app.include_router(generations_router)
+app.include_router(builder_router)
 
 
 @app.get("/")

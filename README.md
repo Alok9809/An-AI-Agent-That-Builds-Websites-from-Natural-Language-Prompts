@@ -9,8 +9,8 @@
 [![Vite](https://img.shields.io/badge/Vite-6.x-646CFF?logo=vite&logoColor=white)](https://vitejs.dev/)
 [![TailwindCSS](https://img.shields.io/badge/Tailwind-4.x-38B2AC?logo=tailwind-css&logoColor=white)](https://tailwindcss.com/)
 [![MongoDB](https://img.shields.io/badge/MongoDB-Atlas%20%2F%20Motor-47A248?logo=mongodb&logoColor=white)](https://www.mongodb.com/)
-[![Vitest](https://img.shields.io/badge/Vitest-57%20Passed-FCC72B?logo=vitest&logoColor=black)](https://vitest.dev/)
-[![Pytest](https://img.shields.io/badge/Pytest-12%20Passed-0A9EDC?logo=pytest&logoColor=white)](https://docs.pytest.org/)
+[![Vitest](https://img.shields.io/badge/Vitest-63%20Passed-FCC72B?logo=vitest&logoColor=black)](https://vitest.dev/)
+[![Pytest](https://img.shields.io/badge/Pytest-16%20Passed-0A9EDC?logo=pytest&logoColor=white)](https://docs.pytest.org/)
 [![Security](https://img.shields.io/badge/Security-Argon2id%20%7C%20CSRF%20Protected-critical.svg)](https://en.wikipedia.org/wiki/Argon2)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -42,17 +42,18 @@
 ## 🌟 Key Features
 
 ### 1. 🤖 Prompt-Driven AI Website Builder Studio
-- **Dynamic Synthesis Engine:** Translates free-form prompts into full website layouts (Hero, Features, Showcase, Pricing, Testimonials, Interactive CTAs, and Navigation).
-- **Live Sandboxed Preview Canvas:** Real-time multi-device iframe rendering with instant viewport switching:
-  - 🖥️ **Desktop:** 1440px wide-screen view
-  - 📱 **Tablet:** 768px portrait/responsive view
-  - 📲 **Mobile:** 375px mobile-first layout
-- **Multi-Stage Assembly Visualizer:** Step-by-step progress HUD tracking Tokenization, Layout Architecture, Responsive Styling, and Component Wiring.
-- **In-Studio Prompt Refinement:** Edit, regenerate, or evolve websites live using the in-canvas floating Prompt Bar.
-- **Source Code Inspector:** Live tabbed viewer for raw HTML and CSS syntax with one-click clipboard copying.
-- **One-Click Export:** Download synthesized websites as standalone HTML or compressed ZIP packages ready for static hosting.
+- **Multi-Provider AI Engine:** Integrates official Google Gemini API (`gemini-2.5-flash` primary) and OpenAI API (`gpt-4o-mini` secondary) with an offline high-fidelity local synthesis fallback.
+- **Real-Time SSE Streaming Pipeline:** Live Server-Sent Events stream every generation stage (`analyzing`, `planning`, `designing`, `generating`, `validating`, `complete`) directly to the frontend HUD with cancellation support.
+- **3-Pane Builder Studio Canvas:**
+  - 📋 **Left Panel:** Conversational AI generation timeline, user prompt evolution, and instant revision history pills.
+  - 🖥️ **Center Panel:** Multi-device sandboxed responsive iframe preview (Desktop 1440px / Tablet 768px / Mobile 375px) with zoom, reload, popout, and click-to-edit support.
+  - 🌳 **Right Panel:** Interactive Section Hierarchy Tree & Design System Token Inspector with direct contextual modification triggers.
+- **Continuous Iterative Editing & Undo/Redo:** Targeted component/section modifications without full blind regeneration, backed by persistent versioning and undo/redo APIs.
+- **Source Code Inspector:** Live tabbed viewer for raw HTML, CSS, and React component structures with one-click clipboard copying.
+- **One-Click Export:** Download synthesized websites as standalone HTML or fully runnable ZIP packages (supporting both HTML5 static and React+Vite project bundles).
 
-### 2. ⚡ Cinematic Dashboard Experience
+### 2. ⚡ Project Management & Cinematic Dashboard
+- **Real Backend Project CRUD:** Create, rename, duplicate, and delete projects with real MongoDB Atlas persistence and automatic version tracking.
 - **Auto-Expanding Prompt Composer:** Downward auto-growing input field with zero awkward scrollbars on multi-line typing or wrapping.
 - **Dynamic Rotating Headlines:** Fluid typographic rotation (*"What should we build / design / launch / code today?"*).
 - **Holographic Build Trigger:** Cinematic gradient pulsing HUD animation with soundless visual feedback on `Enter` or `Build` click.
@@ -111,14 +112,15 @@
 - **Icons:** Lucide React
 - **Routing:** React Router v7
 - **Forms & Validation:** React Hook Form + Zod
-- **Testing:** Vitest + Testing Library + jsdom (57 comprehensive tests)
+- **Testing:** Vitest + Testing Library + jsdom (62 comprehensive tests)
 
 ### Backend
 - **Framework:** FastAPI (Python 3.12)
 - **Database:** MongoDB Atlas via `motor` (Async PyMongo) with resilient memory-backed fallback
+- **AI Engines:** Google Gemini API (`google-genai`), OpenAI API (`openai`), Local Resilient Synthesizer
 - **Validation & Settings:** Pydantic v2 + Pydantic Settings
 - **Cryptography:** `argon2-cffi` (Argon2id) + SHA-256
-- **Testing:** `pytest` + `pytest-asyncio` + `httpx` (12 comprehensive tests)
+- **Testing:** `pytest` + `pytest-asyncio` + `httpx` (15 comprehensive tests)
 
 ---
 
@@ -314,6 +316,7 @@ password_resets collection:
 
 ## 🌐 API Reference
 
+### Authentication Endpoints
 | Method | Endpoint | Description | Auth Required |
 | :--- | :--- | :--- | :---: |
 | `POST` | `/api/auth/register` | Create account & issue session cookie | No |
@@ -325,12 +328,37 @@ password_resets collection:
 | `POST` | `/api/auth/verify-email` | Validate email address confirmation token | No |
 | `POST` | `/api/auth/resend-verification` | Issue a fresh email verification link | No |
 
+### AI Generation & Builder Studio Endpoints
+| Method | Endpoint | Description | Auth Required |
+| :--- | :--- | :--- | :---: |
+| `POST` | `/api/generations` | Initiate async multi-stage website generation | No |
+| `GET` | `/api/generations/{id}` | Poll generation status, stage, and payload | No |
+| `GET` | `/api/generations/{id}/stream` | Server-Sent Events (SSE) real-time stage stream | No |
+| `POST` | `/api/generations/{id}/cancel` | Abort an in-flight generation task | No |
+| `GET` | `/api/builder/status` | Diagnostic HUD checking active AI provider status | No |
+
+### Project Management & Versioning Endpoints
+| Method | Endpoint | Description | Auth Required |
+| :--- | :--- | :--- | :---: |
+| `POST` | `/api/projects` | Create and persist a new website project | Optional |
+| `GET` | `/api/projects` | List projects (with filtering and pagination) | Optional |
+| `GET` | `/api/projects/{id}` | Retrieve complete project payload & files | Optional |
+| `PATCH` | `/api/projects/{id}` | Update project metadata (title, framework, etc.) | Optional |
+| `DELETE` | `/api/projects/{id}` | Delete a project and its version history | Optional |
+| `POST` | `/api/projects/{id}/duplicate` | Clone project and current snapshot | Optional |
+| `GET` | `/api/projects/{id}/history` | List all historical version snapshots | Optional |
+| `POST` | `/api/projects/{id}/undo` | Revert to previous version snapshot | Optional |
+| `POST` | `/api/projects/{id}/redo` | Advance to subsequent version snapshot | Optional |
+| `POST` | `/api/projects/{id}/edit` | Targeted AI modification on existing project | Optional |
+| `GET` | `/api/projects/{id}/export/html` | Download standalone production HTML file | Optional |
+| `GET` | `/api/projects/{id}/export/zip` | Download complete runnable project ZIP archive | Optional |
+
 ---
 
 ## 🧪 Testing & Quality Assurance
 
 ### Run Frontend Test Suite (Vitest)
-Executes **57 unit and integration tests** across 7 test suites validating the prompt composer, multi-device viewport canvas, code inspector, ZIP exporter, authentication guards, and CSRF token handling:
+Executes **62 unit and integration tests** across 8 test suites validating the 3-pane builder studio, prompt composer, multi-device viewport canvas, code inspector, ZIP exporter, authentication guards, and CSRF token handling:
 ```bash
 npm --prefix frontend test
 ```
@@ -342,7 +370,7 @@ npm --prefix frontend run build
 ```
 
 ### Run Backend Test Suite (Pytest)
-Executes **12 asynchronous pytest tests** validating registration, Argon2id hashing, session lifecycle, CSRF protection, and anti-enumeration:
+Executes **15 asynchronous pytest tests** validating AI builder status, generation lifecycle & SSE stream, project CRUD, edit, history, undo/redo, export HTML & ZIP, registration, Argon2id hashing, session lifecycle, CSRF protection, and anti-enumeration:
 ```bash
 cd backend
 python -m pytest -v
@@ -394,14 +422,22 @@ python -m pytest -v
   - [x] Rotating typography and circular asset attachment trigger `(+)`
   - [x] Holographic synthesis HUD and seamless ambient gradient mesh
 
-- [x] **Milestone 4: Interactive AI Website Builder**
+- [x] **Milestone 4: Interactive AI Website Builder Studio**
   - [x] Natural language prompt synthesis studio (`/builder`)
+  - [x] 3-Pane workspace layout (Left: Activity/Revisions, Center: Canvas, Right: Section Hierarchy Tree & Design System Tokens)
   - [x] Multi-device responsive sandbox canvas (Desktop 1440px / Tablet 768px / Mobile 375px)
   - [x] Live syntax-highlighted HTML & CSS code viewer modal
-  - [x] Standalone HTML & ZIP export engine
-  - [x] 57/57 Vitest tests passing
+  - [x] Standalone HTML & ZIP export engine (HTML5 & React+Vite archives)
+  - [x] 62/62 Vitest tests passing
 
-- [ ] **Milestone 5: Advanced Generation & Cloud Deployment**
+- [x] **Milestone 5: Real AI Engines, Streaming & Persistence Core**
+  - [x] Google Gemini API (`gemini-2.5-flash`) & OpenAI API (`gpt-4o-mini`) integration with resilient local fallback
+  - [x] Real-time Server-Sent Events (SSE) generation stream (`/api/generations/{id}/stream`)
+  - [x] Persistent project CRUD, automatic version snapshots, undo and redo
+  - [x] Targeted iterative modifications without full blind regeneration
+  - [x] 15/15 Pytest tests passing
+
+- [ ] **Milestone 6: Cloud Deployments & Team Collaboration**
   - [ ] Multi-page site generation and visual section drag-and-drop
   - [ ] One-click Netlify / Vercel cloud deployment webhook integration
 

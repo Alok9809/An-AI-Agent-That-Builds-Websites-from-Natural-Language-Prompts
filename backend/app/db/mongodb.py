@@ -9,6 +9,49 @@ from app.core.config import settings
 logger = logging.getLogger("forma.db")
 
 
+class InMemoryAsyncCursor:
+    """Async cursor mimicking Motor's AsyncIOMotorCursor."""
+
+    def __init__(self, docs: List[Dict[str, Any]]):
+        self._docs = list(docs)
+        self._index = 0
+
+    def sort(self, key_or_list: Any, direction: int = 1):
+        if isinstance(key_or_list, str):
+            reverse = direction == -1
+            self._docs.sort(key=lambda d: d.get(key_or_list) or "", reverse=reverse)
+        elif isinstance(key_or_list, list) and len(key_or_list) > 0:
+            k, d = key_or_list[0]
+            reverse = d == -1
+            self._docs.sort(key=lambda item: item.get(k) or "", reverse=reverse)
+        return self
+
+    def limit(self, n: int):
+        self._docs = self._docs[:n]
+        return self
+
+    def skip(self, n: int):
+        self._docs = self._docs[n:]
+        return self
+
+    async def to_list(self, length: Optional[int] = None) -> List[Dict[str, Any]]:
+        docs = [dict(d) for d in self._docs]
+        if length is not None:
+            return docs[:length]
+        return docs
+
+    def __aiter__(self):
+        self._index = 0
+        return self
+
+    async def __anext__(self):
+        if self._index < len(self._docs):
+            doc = dict(self._docs[self._index])
+            self._index += 1
+            return doc
+        raise StopAsyncIteration
+
+
 class InMemoryAsyncCollection:
     """
     In-memory async mock collection to guarantee complete functionality
@@ -49,6 +92,16 @@ class InMemoryAsyncCollection:
             elif doc_val != v:
                 return False
         return True
+
+    def find(self, query: Optional[Dict[str, Any]] = None) -> InMemoryAsyncCursor:
+        q = query or {}
+        now = datetime.now(timezone.utc)
+        self._docs = [
+            d for d in self._docs 
+            if not ("expires_at" in d and isinstance(d["expires_at"], datetime) and d["expires_at"] < now)
+        ]
+        matched = [dict(d) for d in self._docs if self._matches(d, q)]
+        return InMemoryAsyncCursor(matched)
 
     async def find_one(self, query: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         # Auto-purge expired docs if expires_at in doc
@@ -146,6 +199,22 @@ class MongoDBManager:
     def email_verifications(self):
         return self.get_collection("email_verifications")
 
+    @property
+    def projects(self):
+        return self.get_collection("projects")
+
+    @property
+    def project_versions(self):
+        return self.get_collection("project_versions")
+
+    @property
+    def generations(self):
+        return self.get_collection("generations")
+
+    @property
+    def conversations(self):
+        return self.get_collection("conversations")
+
     async def connect(self):
         """Initializes connection to MongoDB Atlas / server with fallback."""
         try:
@@ -212,6 +281,21 @@ class MongoDBManager:
             # Email Verifications: unique on token_hash, TTL on expires_at
             await self.email_verifications.create_index("token_hash", unique=True)
             await self.email_verifications.create_index("expires_at", expireAfterSeconds=0)
+
+            # Projects: user_id index and updated_at
+            await self.projects.create_index("id", unique=True)
+            await self.projects.create_index("user_id")
+            await self.projects.create_index("updated_at")
+
+            # Project Versions: project_id and version_number
+            await self.project_versions.create_index([("project_id", ASCENDING), ("version_number", ASCENDING)])
+
+            # Generations: generation_id index
+            await self.generations.create_index("generation_id", unique=True)
+            await self.generations.create_index("user_id")
+
+            # Conversations: project_id index
+            await self.conversations.create_index("project_id")
         except Exception as e:
             logger.warning("Index initialization notice: %s", e)
 

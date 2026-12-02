@@ -15,6 +15,31 @@ vi.mock('react-router-dom', async () => {
   }
 })
 
+const SAMPLE_PROJECTS = [
+  {
+    id: 'user-proj-1',
+    title: 'CampusOS - Student Portal',
+    prompt: 'Build a complete Student Management System with Admin, Teacher and Student roles.',
+    device: 'Desktop',
+    updatedAt: '10 mins ago',
+    updatedTimestamp: Date.now() - 10 * 60 * 1000,
+    status: 'Published',
+    category: 'recent',
+    accentColor: '#3867FF',
+  },
+  {
+    id: 'user-proj-2',
+    title: 'MedCore - Hospital Desk',
+    prompt: 'Build a Hospital Management System with patients, doctors and billing.',
+    device: 'Desktop',
+    updatedAt: '1 hour ago',
+    updatedTimestamp: Date.now() - 60 * 60 * 1000,
+    status: 'Draft',
+    category: 'drafts',
+    accentColor: '#06B6D4',
+  },
+]
+
 describe('DashboardPage Component', () => {
   const mockUser = {
     id: 'user-123',
@@ -50,7 +75,7 @@ describe('DashboardPage Component', () => {
     renderDashboard()
     expect(screen.getByText('FORMA')).toBeDefined()
     expect(screen.getByText('AGENT ENGINE ACTIVE')).toBeDefined()
-    expect(screen.getByText('AL')).toBeDefined() // Initials of Ada Lovelace
+    expect(screen.getByText('AL')).toBeDefined()
     expect(screen.getByText('ada@forma.ai')).toBeDefined()
   })
 
@@ -62,11 +87,18 @@ describe('DashboardPage Component', () => {
     expect(screen.getByRole('button', { name: /^Build$/i })).toBeDefined()
   })
 
+  it('starts with zero dummy projects when no projects exist', () => {
+    renderDashboard()
+    expect(screen.getByText('No projects yet')).toBeDefined()
+    expect(screen.queryByText('NeuralSync - AI Workflow Engine')).toBeNull()
+    expect(screen.queryByText('Aura Studio - Architecture')).toBeNull()
+  })
+
   it('submits hero prompt and navigates to /builder?prompt=...', () => {
     renderDashboard()
     const promptInput = screen.getByPlaceholderText(/Describe the website you want to build/i)
     fireEvent.change(promptInput, { target: { value: 'Sleek luxury ecommerce store' } })
-    
+
     const submitBtn = screen.getByRole('button', { name: /^Build$/i })
     fireEvent.click(submitBtn)
 
@@ -89,28 +121,28 @@ describe('DashboardPage Component', () => {
     expect(screen.getByText('Drafts')).toBeDefined()
   })
 
-  it('filters project cards when clicking "Drafts" and "Recent" tabs', () => {
+  it('filters user projects when clicking "Drafts" and "Recent" tabs', () => {
+    localStorage.setItem('forma_projects_v2', JSON.stringify(SAMPLE_PROJECTS))
     renderDashboard()
-    
-    // Switch to Drafts
+
     const draftsTab = screen.getByText('Drafts')
     fireEvent.click(draftsTab)
-    expect(screen.getByText('Solstice - Ambient Soundscapes')).toBeDefined()
-    expect(screen.queryByText('NeuralSync - AI Workflow Engine')).toBeNull()
+    expect(screen.getAllByText('MedCore - Hospital Desk').length).toBeGreaterThan(0)
+    expect(screen.queryByText('CampusOS - Student Portal')).toBeNull()
 
-    // Switch to Recent
     const recentTab = screen.getByText('Recent')
     fireEvent.click(recentTab)
-    expect(screen.getByText('NeuralSync - AI Workflow Engine')).toBeDefined()
+    expect(screen.getAllByText('CampusOS - Student Portal').length).toBeGreaterThan(0)
   })
 
   it('filters project cards in real-time when searching', () => {
+    localStorage.setItem('forma_projects_v2', JSON.stringify(SAMPLE_PROJECTS))
     renderDashboard()
     const searchInput = screen.getByPlaceholderText('Search projects...')
-    fireEvent.change(searchInput, { target: { value: 'Hyper-Mobility' } })
+    fireEvent.change(searchInput, { target: { value: 'Hospital' } })
 
-    expect(screen.getByText('Veloce - Hyper-Mobility')).toBeDefined()
-    expect(screen.queryByText('Aura Studio - Architecture')).toBeNull()
+    expect(screen.getAllByText('MedCore - Hospital Desk').length).toBeGreaterThan(0)
+    expect(screen.queryByText('CampusOS - Student Portal')).toBeNull()
   })
 
   it('renders the "+ Blank Project" empty state card and navigates to /builder', () => {
@@ -122,15 +154,8 @@ describe('DashboardPage Component', () => {
     expect(mockNavigate).toHaveBeenCalledWith('/builder')
   })
 
-  it('renders mock project cards with title, prompt, device preview badge, and status', () => {
-    renderDashboard()
-    expect(screen.getByText('NeuralSync - AI Workflow Engine')).toBeDefined()
-    expect(screen.getByText('Aura Studio - Architecture')).toBeDefined()
-    expect(screen.getAllByText('Desktop').length).toBeGreaterThan(0)
-    expect(screen.getAllByText('Published').length).toBeGreaterThan(0)
-  })
-
   it('opens action menu and handles project rename flow', async () => {
+    localStorage.setItem('forma_projects_v2', JSON.stringify(SAMPLE_PROJECTS))
     renderDashboard()
     const actionButtons = screen.getAllByLabelText('Project actions')
     fireEvent.click(actionButtons[0])
@@ -138,21 +163,21 @@ describe('DashboardPage Component', () => {
     const renameBtn = screen.getByText('Rename')
     fireEvent.click(renameBtn)
 
-    // Modal appears
     expect(screen.getByText('Rename Project')).toBeDefined()
-    const renameInput = screen.getByDisplayValue('NeuralSync - AI Workflow Engine')
+    const renameInput = screen.getByDisplayValue('CampusOS - Student Portal')
     fireEvent.change(renameInput, { target: { value: 'QuantumFlow Studio' } })
 
     const saveBtn = screen.getByText('Save Changes')
     fireEvent.click(saveBtn)
 
-    expect(screen.getByText('QuantumFlow Studio')).toBeDefined()
+    expect(screen.getAllByText('QuantumFlow Studio').length).toBeGreaterThan(0)
   })
 
   it('opens action menu and handles project delete flow', async () => {
+    localStorage.setItem('forma_projects_v2', JSON.stringify(SAMPLE_PROJECTS))
     renderDashboard()
-    const targetProjectTitle = 'NeuralSync - AI Workflow Engine'
-    expect(screen.getByText(targetProjectTitle)).toBeDefined()
+    const targetProjectTitle = 'CampusOS - Student Portal'
+    expect(screen.getAllByText(targetProjectTitle).length).toBeGreaterThan(0)
 
     const actionButtons = screen.getAllByLabelText('Project actions')
     fireEvent.click(actionButtons[0])
@@ -160,7 +185,6 @@ describe('DashboardPage Component', () => {
     const deleteMenuItem = screen.getByText('Delete')
     fireEvent.click(deleteMenuItem)
 
-    // Confirmation modal appears
     expect(screen.getByRole('button', { name: 'Delete Project' })).toBeDefined()
     const confirmDeleteBtn = screen.getByRole('button', { name: 'Delete Project' })
     fireEvent.click(confirmDeleteBtn)
