@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useRef, useEffect } from 'react';
+import React, { useState, useMemo, useRef } from 'react';
 import {
   Folder,
   FolderOpen,
@@ -74,19 +74,19 @@ export function ProjectCodeEditor({
   const fileKeys = useMemo(() => Object.keys(files), [files]);
   const defaultFile = initialActiveFile || fileKeys.find(f => f === 'src/App.jsx') || fileKeys[0] || 'index.html';
 
-  const [activeFile, setActiveFile] = useState(defaultFile);
-  const [openFolders, setOpenFolders] = useState({ src: true, 'src/components': true, 'src/data': true, 'src/pages': true, 'src/hooks': true });
+  const [selectedFile, setSelectedFile] = useState(defaultFile);
+  const [openFolders, setOpenFolders] = useState({ src: true, backend: true, 'src/components': true, 'src/data': true, 'src/pages': true, 'src/hooks': true });
   const [copied, setCopied] = useState(false);
   const [modifiedFiles, setModifiedFiles] = useState({});
 
   const textareaRef = useRef(null);
   const lineNumbersRef = useRef(null);
 
-  useEffect(() => {
-    if (initialActiveFile && files[initialActiveFile]) {
-      setActiveFile(initialActiveFile);
-    }
-  }, [initialActiveFile, files]);
+  const activeFile = useMemo(() => {
+    if (selectedFile && files[selectedFile]) return selectedFile;
+    if (initialActiveFile && files[initialActiveFile]) return initialActiveFile;
+    return defaultFile;
+  }, [selectedFile, initialActiveFile, files, defaultFile]);
 
   const tree = useMemo(() => buildFileTree(files), [files]);
   const activeContent = files[activeFile] || '';
@@ -100,7 +100,7 @@ export function ProjectCodeEditor({
   };
 
   const handleSelectFile = (path) => {
-    setActiveFile(path);
+    setSelectedFile(path);
     onFileSelect?.(path);
   };
 

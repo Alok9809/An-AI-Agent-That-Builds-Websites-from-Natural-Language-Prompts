@@ -258,6 +258,7 @@ export const DashboardPage = () => {
   const [isBuilding, setIsBuilding] = useState(false)
   const fileInputRef = useRef(null)
   const textareaRef = useRef(null)
+  const heroSectionRef = useRef(null)
 
   // Keep input box compact: wrap text and cap height so input box does not grow excessively
   useEffect(() => {
@@ -393,9 +394,19 @@ export const DashboardPage = () => {
     setPromptInput(current + chosen)
   }
 
-  // Handle Quick Blank Project
+  // Handle Quick Blank Project: smooth-scroll back to dashboard prompt canvas instead of redirecting
   const handleOpenBlankProject = () => {
-    navigate('/builder')
+    if (heroSectionRef.current?.scrollIntoView) {
+      heroSectionRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    }
+    window.scrollTo?.({ top: 0, behavior: 'smooth' })
+    setTimeout(() => {
+      try {
+        textareaRef.current?.focus({ preventScroll: true })
+      } catch {
+        textareaRef.current?.focus?.()
+      }
+    }, 350)
   }
 
   // Open Project in Builder
@@ -606,7 +617,7 @@ export const DashboardPage = () => {
         </header>
 
         {/* Hero Content Seamlessly Flowing Below Navbar */}
-        <section className="relative z-10 max-w-4xl mx-auto px-4 sm:px-8 pt-6 sm:pt-12 flex flex-col items-center text-center gap-7">
+        <section ref={heroSectionRef} className="relative z-10 max-w-4xl mx-auto px-4 sm:px-8 pt-6 sm:pt-12 flex flex-col items-center text-center gap-7">
           {/* Top Centered Pill: Forma AI Creative Workspace */}
           <div className="inline-flex items-center gap-2.5 px-4 py-1.5 rounded-full bg-[#111A30]/80 border border-[#252B3A] backdrop-blur-xl shadow-lg transition-transform hover:scale-[1.02] cursor-default">
             {/* Custom Gradient F Icon */}

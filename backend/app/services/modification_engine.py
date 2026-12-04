@@ -3,9 +3,20 @@ import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from app.services.ai_provider import BaseAIProvider, get_ai_provider, strip_code_fences
+from app.services.ai_provider import BaseAIProvider, LocalOllamaProvider, get_ai_provider, strip_code_fences
 from app.services.code_generator import _build_backend_scaffolding, _build_purpose_driven_fallback_page, _pascal_case
 from app.services.code_validator import repair_project_files_async, validate_project_files
+from app.services.project_memory import (
+    analyze_change_impact,
+    build_project_context,
+    build_project_index,
+    load_project_context,
+    record_error_and_fix,
+    record_modification,
+    save_project_context,
+    select_token_budget_context,
+)
+from app.services.workspace_manager import workspace_manager
 
 logger = logging.getLogger("forma.modification_engine")
 
@@ -229,70 +240,130 @@ async def modify_project_files_async(
     spec: Optional[Dict[str, Any]] = None,
     selected_element: Optional[Dict[str, Any]] = None,
     provider: Optional[BaseAIProvider] = None,
+    project_id: Optional[str] = None,
 ) -> Tuple[Dict[str, str], List[str], str]:
     """
-    Context-aware multi-file modification engine:
-    1. When LLM is configured: performs impact analysis -> reads affected files + wiring files
+    Context-aware multi-file modification engine using structured project memory:
+    1. Loads persisted ProjectContext (prior requirements, API contracts, known errors/fixes) if available.
+    2. When LLM is configured: performs impact analysis -> reads affected files + wiring files
        -> requests targeted complete file updates -> validates entire project + auto-repairs.
        Raises RuntimeError if LLM edits remain invalid after repair (never silently corrupts).
-    2. When offline: runs structural modifier and validates result.
+    3. When offline: runs structural modifier and validates result.
     """
     active_provider = provider or get_ai_provider()
+    proj_memory: Optional[Dict[str, Any]] = None
+    if project_id:
+        proj_root = workspace_manager.get_project_root(project_id, create=False)
+        if proj_root.exists():
+            proj_memory = load_project_context(proj_root)
 
     if active_provider.is_llm:
         manifest = sorted(files.keys())
-        impacted_paths: List[str] = []
-        try:
-            impact_prompt = (
-                f"Modification Instruction: {instruction}\n"
-                f"Existing Files Manifest:\n{json.dumps(manifest)}\n"
-                f"Specification Summary: {json.dumps({'brand': (spec or {}).get('brand_name'), 'pages': [p.get('name') for p in (spec or {}).get('pages', [])], 'entities': [e.get('name') for e in (spec or {}).get('entities', [])]})}\n"
-            )
-            impact = await active_provider.generate_json(
-                prompt=impact_prompt,
-                system_prompt=IMPACT_ANALYSIS_PROMPT,
-                temperature=0.1,
-                max_retries=1,
-            )
-            impacted_paths = list(impact.get("affected_existing_files") or [])
-        except Exception as exc:
-            logger.debug("Impact analysis skipped, using heuristic file selection: %s", exc)
+        is_local = isinstance(active_provider, LocalOllamaProvider)
+        det_impact = analyze_change_impact(files, instruction, spec=spec)
+        impacted_paths: List[str] = list(det_impact.get("candidate_files") or [])
 
-        relevant = _select_relevant_files(files, instruction, impacted_paths=impacted_paths)
+        if not is_local:
+            try:
+                impact_prompt = (
+                    f"Modification Instruction: {instruction}\n"
+                    f"Existing Files Manifest:\n{json.dumps(manifest)}\n"
+                    f"Specification Summary: {json.dumps({'brand': (spec or {}).get('brand_name'), 'pages': [p.get('name') for p in (spec or {}).get('pages', [])], 'entities': [e.get('name') for e in (spec or {}).get('entities', [])]})}\n"
+                )
+                impact = await active_provider.generate_json(
+                    prompt=impact_prompt,
+                    system_prompt=IMPACT_ANALYSIS_PROMPT,
+                    temperature=0.1,
+                    max_retries=1,
+                )
+                impacted_paths = list(dict.fromkeys([*(impact.get("affected_existing_files") or []), *impacted_paths]))
+            except Exception as exc:
+                logger.debug("Impact analysis skipped, using heuristic file selection: %s", exc)
+
+        relevant, ctx_summary = select_token_budget_context(
+            files,
+            instruction,
+            impacted_paths=impacted_paths,
+            max_chars=12000 if is_local else None,
+        )
+        proj_index = build_project_index(files, spec=spec)
+        index_limit = 2000 if is_local else 4000
+        memory_notes = ""
+        if proj_memory:
+            compact_mem = {
+                "original_requirements": str(proj_memory.get("original_requirements", ""))[:240],
+                "recent_modifications": (proj_memory.get("modifications") or [])[-3:],
+                "known_errors": (proj_memory.get("known_errors") or [])[-3:],
+                "api_contracts": (proj_memory.get("api_contracts") or [])[:8],
+            }
+            memory_notes = f"\nProject Memory:\n{json.dumps(compact_mem, indent=2)}\n"
+
         edit_prompt = (
             f"Modification Instruction: {instruction}\n"
             + (f"Selected UI Element Context: {json.dumps(selected_element)}\n" if selected_element else "")
+            + memory_notes
+            + f"\nProject Symbolic Index Summary:\n{json.dumps(proj_index['files'], indent=2)[:index_limit]}\n"
             + f"\nAll Project Files Manifest:\n{json.dumps(manifest)}\n"
-            + f"\nRelevant File Contents:\n{json.dumps(relevant, indent=2)}\n\n"
-            + "Return JSON with `summary`, `modified_files`, and optional `deleted_files`."
+            + f"\nRelevant File Contents ({ctx_summary['used_chars']} chars):\n{json.dumps(relevant, indent=2)}\n\n"
+            + "Return JSON with `summary`, `modified_files` (or structured `operations`), and optional `deleted_files`."
         )
         result = await active_provider.generate_json(
             prompt=edit_prompt,
             system_prompt=MODIFICATION_SYSTEM_PROMPT,
             temperature=0.2,
+            max_retries=1 if is_local else None,
         )
-        mod_map = result.get("modified_files") or {}
-        if not isinstance(mod_map, dict) or not mod_map:
+        mod_map = dict(result.get("modified_files") or {})
+        deleted_list = list(result.get("deleted_files") or [])
+
+        for op in result.get("operations") or []:
+            op_type = op.get("operation")
+            op_path = op.get("path")
+            if op_type in {"create_file", "update_file"} and op_path and isinstance(op.get("content"), str):
+                mod_map[op_path] = op["content"]
+            elif op_type == "delete_file" and op_path:
+                deleted_list.append(op_path)
+
+        if not mod_map and not deleted_list:
             raise RuntimeError("AI modification did not produce any updated files.")
 
+        from app.services.agent_orchestrator import sanitize_llm_page_theme
+
         candidate_files = dict(files)
-        for del_path in result.get("deleted_files") or []:
+        for del_path in deleted_list:
             candidate_files.pop(del_path, None)
 
         modified_paths: List[str] = []
         for path, content in mod_map.items():
             if isinstance(content, str) and content.strip():
-                candidate_files[path] = strip_code_fences(content)
+                cleaned_content = strip_code_fences(content)
+                if path.startswith("src/pages/") and spec:
+                    cleaned_content = sanitize_llm_page_theme(cleaned_content, spec)
+                candidate_files[path] = cleaned_content
                 modified_paths.append(path)
 
         validation = validate_project_files(candidate_files)
+        repair_notes: List[str] = []
         if not validation["valid"]:
-            repaired, _ = await repair_project_files_async(validation["files"], validation, active_provider)
+            repaired, repair_notes = await repair_project_files_async(validation["files"], validation, active_provider)
             validation = validate_project_files(repaired)
             if not validation["valid"]:
+                if project_id and proj_memory:
+                    updated_mem = record_error_and_fix(proj_memory, validation["errors"])
+                    save_project_context(workspace_manager.get_project_root(project_id, create=False), updated_mem)
                 raise RuntimeError(f"Modified project failed validation: {validation['errors']}")
 
-        return validation["files"], modified_paths, result.get("summary", "Applied LLM modifications")
+        summary_text = result.get("summary", "Applied LLM modifications")
+        if project_id:
+            root = workspace_manager.get_project_root(project_id, create=True)
+            ctx = proj_memory or build_project_context(project_id, (spec or {}).get("description", ""), validation["files"], spec=spec)
+            ctx["module_exports"] = build_project_index(validation["files"], spec=spec)["files"]
+            ctx = record_modification(ctx, instruction, modified_paths, summary_text)
+            if repair_notes:
+                ctx = record_error_and_fix(ctx, [], repair_notes)
+            save_project_context(root, ctx)
+
+        return validation["files"], modified_paths, summary_text
 
     updated, modified_paths, summary = _apply_structural_modification(
         files=files, instruction=instruction, spec=spec, selected_element=selected_element
@@ -300,4 +371,10 @@ async def modify_project_files_async(
     validation = validate_project_files(updated)
     if not validation["valid"]:
         raise RuntimeError(f"Fallback modification failed validation: {validation['errors']}")
+    if project_id:
+        root = workspace_manager.get_project_root(project_id, create=False)
+        if root.exists():
+            ctx = proj_memory or build_project_context(project_id, (spec or {}).get("description", ""), validation["files"], spec=spec)
+            ctx = record_modification(ctx, instruction, modified_paths, summary)
+            save_project_context(root, ctx)
     return validation["files"], modified_paths, summary

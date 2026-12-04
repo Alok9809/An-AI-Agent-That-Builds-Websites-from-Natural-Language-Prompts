@@ -145,13 +145,16 @@ describe('DashboardPage Component', () => {
     expect(screen.queryByText('CampusOS - Student Portal')).toBeNull()
   })
 
-  it('renders the "+ Blank Project" empty state card and navigates to /builder', () => {
+  it('renders the "+ Blank Project" empty state card and smooth-scrolls to top hero without navigating', () => {
+    const scrollToSpy = vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
     renderDashboard()
     const blankCard = screen.getByText('+ Blank Project')
     expect(blankCard).toBeDefined()
 
     fireEvent.click(blankCard)
-    expect(mockNavigate).toHaveBeenCalledWith('/builder')
+    expect(mockNavigate).not.toHaveBeenCalled()
+    expect(scrollToSpy).toHaveBeenCalledWith({ top: 0, behavior: 'smooth' })
+    scrollToSpy.mockRestore()
   })
 
   it('opens action menu and handles project rename flow', async () => {

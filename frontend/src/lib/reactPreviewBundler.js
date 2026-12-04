@@ -21,6 +21,38 @@ function resolveModulePath(basePath, relativePath) {
   return baseParts.join('/');
 }
 
+function isPreviewIgnoredFile(filePath) {
+  const norm = String(filePath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  if (
+    norm.startsWith('backend/') ||
+    norm.startsWith('node_modules/') ||
+    norm.startsWith('tests/') ||
+    norm.includes('/tests/') ||
+    /\.(test|spec)\.[cm]?[jt]sx?$/i.test(norm) ||
+    /(^|\/)(vite|tailwind|postcss|vitest|eslint)\.config\.[cm]?[jt]s$/i.test(norm)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Rewrites ES module `import.meta` AST nodes into `__formaImportMeta` so
+ * Vite-style source (e.g. `import.meta.env.VITE_API_URL`) executes cleanly inside
+ * the CommonJS virtual module runner without `SyntaxError: Cannot use 'import.meta' outside a module`.
+ */
+function importMetaToShimPlugin({ types: t }) {
+  return {
+    visitor: {
+      MetaProperty(path) {
+        if (path.node.meta?.name === 'import' && path.node.property?.name === 'meta') {
+          path.replaceWith(t.identifier('__formaImportMeta'));
+        }
+      },
+    },
+  };
+}
+
 /**
  * Finds a matching file in the files map, handling optional extensions
  */
@@ -59,8 +91,11 @@ export function bundleMultiFileProject(files = {}) {
   const transpiledModules = {};
   const syntaxErrors = [];
 
-  // Transpile all JS/JSX/TS/TSX/CSS/JSON files
+  // Transpile all frontend JS/JSX/TS/TSX/CSS/JSON files
   for (const [filePath, content] of Object.entries(files)) {
+    if (isPreviewIgnoredFile(filePath)) {
+      continue;
+    }
     if (filePath.endsWith('.jsx') || filePath.endsWith('.js') || filePath.endsWith('.tsx') || filePath.endsWith('.ts')) {
       try {
         const prepared = (filePath.endsWith('.jsx') || filePath.endsWith('.tsx')) && !/import\s+React[\s,{*]/.test(content)
@@ -71,6 +106,7 @@ export function bundleMultiFileProject(files = {}) {
             ['env', { modules: 'commonjs' }],
             ['react', { runtime: 'classic' }]
           ],
+          plugins: [importMetaToShimPlugin],
           filename: filePath
         });
         transpiledModules[filePath] = transformed.code;
@@ -166,9 +202,21 @@ export function bundleMultiFileProject(files = {}) {
   <!-- Virtual Module System & Runtime Engine -->
   <script>
     (function() {
-      // Catch and surface unhandled errors
+      // Catch unhandled startup/module errors without clobbering PageErrorBoundary recovery UI
       window.onerror = function(msg, url, line, col, error) {
-        showError(msg, url, line);
+        setTimeout(function() {
+          var root = document.getElementById('root');
+          if (!root || root.children.length === 0) {
+            showError(msg, url, line);
+          } else {
+            try {
+              window.parent.postMessage({
+                type: 'FORMA_PREVIEW_ERROR',
+                message: msg || (error && error.message) || 'Runtime issue detected in preview'
+              }, '*');
+            } catch (e) {}
+          }
+        }, 0);
         return false;
       };
 
@@ -313,14 +361,18 @@ export function bundleMultiFileProject(files = {}) {
         moduleCache[actualPath] = module;
 
         var code = modules[actualPath];
-        var fn = new Function('require', 'module', 'exports', 'React', code);
-        
+        var importMetaShim = {
+          env: { MODE: 'preview', DEV: true, PROD: false, SSR: false },
+          url: window.location.href
+        };
+
         var scopedRequire = function(req) {
           return customRequire(actualPath, req);
         };
 
         try {
-          fn(scopedRequire, module, module.exports, window.React);
+          var fn = new Function('require', 'module', 'exports', 'React', '__formaImportMeta', code);
+          fn(scopedRequire, module, module.exports, window.React, importMetaShim);
         } catch (execErr) {
           showError(execErr.message, actualPath);
           throw execErr;

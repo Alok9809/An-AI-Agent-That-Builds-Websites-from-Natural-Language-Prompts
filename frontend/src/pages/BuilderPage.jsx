@@ -1,9 +1,8 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react'
+import { useState, useEffect, useMemo, useRef } from 'react'
 import { useSearchParams, useNavigate } from 'react-router-dom'
 import {
   Menu,
   ChevronDown,
-  History,
   PanelLeft,
   PanelRight,
   Globe,
@@ -16,7 +15,6 @@ import {
   RotateCw,
   ExternalLink,
   Share2,
-  Zap,
   ArrowUp,
   Plus,
   Mic,
@@ -27,31 +25,43 @@ import {
   Pencil,
   Box,
   Check,
-  ArrowLeft,
-  Sparkles,
   Download,
-  UploadCloud,
   X,
   Play,
-  Copy,
   Terminal,
   Undo2,
   Redo2,
   Cloud,
-  MessageSquare,
   Clock,
-  Sliders,
   Eye,
-  Trash2,
+  Loader2,
+  AlertTriangle,
 } from 'lucide-react'
 import { ExportModal } from '../components/builder/ExportModal'
-import { CodeViewer } from '../components/builder/CodeViewer'
 import { ProjectCodeEditor } from '../components/builder/ProjectCodeEditor'
-import { PreviewCanvas } from '../components/builder/PreviewCanvas'
 import { generateClientProject } from '../lib/clientProjectGenerator'
 import { bundleMultiFileProject } from '../lib/reactPreviewBundler'
 import { builderService } from '../services/builder.service'
 import { projectService } from '../services/project.service'
+
+export const VALID_LAYOUT_STYLES = [
+  'sidebar_workspace',
+  'topbar_storefront',
+  'hybrid_portal',
+  'editorial_showcase',
+]
+
+export const LAYOUT_STYLE_LABELS = {
+  sidebar_workspace: 'Sidebar Workspace',
+  topbar_storefront: 'Topbar Storefront',
+  hybrid_portal: 'Hybrid Portal',
+  editorial_showcase: 'Editorial Showcase',
+}
+
+function formatLayoutStyleLabel(layoutStyle) {
+  if (!layoutStyle) return LAYOUT_STYLE_LABELS.sidebar_workspace
+  return LAYOUT_STYLE_LABELS[layoutStyle] || String(layoutStyle)
+}
 
 /**
  * Lightweight dynamic client-side metadata builder derived from generateClientProject.
@@ -89,19 +99,33 @@ export const BuilderPage = () => {
   // Studio Header States
   const [activeTab, setActiveTab] = useState('preview') // 'preview' | 'doc' | 'code' | 'mesh'
   const [deviceView, setDeviceView] = useState('desktop') // 'desktop' | 'tablet' | 'mobile'
-  const [currentRoute, setCurrentRoute] = useState('Homepage')
   const [isSidebarOpen, setIsSidebarOpen] = useState(true)
   const [isRightPanelOpen, setIsRightPanelOpen] = useState(true)
   const [rightPanelTab, setRightPanelTab] = useState('sections') // 'sections' | 'inspector'
   const [selectedSection, setSelectedSection] = useState(null)
   const [iframeKey, setIframeKey] = useState(0)
 
-  // Status & History States
+  // Status, Agent & Execution States
   const [saveStatus, setSaveStatus] = useState('saved') // 'saved' | 'saving'
   const [isStreaming, setIsStreaming] = useState(false)
+  const [isModifying, setIsModifying] = useState(false)
+  const [modificationMessage, setModificationMessage] = useState('')
+  const [lastModification, setLastModification] = useState(null)
+  const activityBottomRef = useRef(null)
   const [streamProgress, setStreamProgress] = useState(100)
   const [streamStage, setStreamStage] = useState('complete')
   const [streamMessage, setStreamMessage] = useState('')
+  const [activeAgent, setActiveAgent] = useState('planner')
+  const [agentTasks, setAgentTasks] = useState([])
+  const [terminalLogs, setTerminalLogs] = useState([])
+  const [failedFiles, setFailedFiles] = useState([])
+  const [generationSummary, setGenerationSummary] = useState(null)
+  const [streamTelemetry, setStreamTelemetry] = useState({ currentFile: null, retryCount: 0, validationStatus: null, buildStatus: null })
+  const [activeGenerationId, setActiveGenerationId] = useState(null)
+  const [isBuildingWorkspace, setIsBuildingWorkspace] = useState(false)
+  const [workspaceStatus, setWorkspaceStatus] = useState(null)
+  const [liveServerUrl, setLiveServerUrl] = useState(null)
+  const [showTerminalLogs, setShowTerminalLogs] = useState(false)
   const [versions, setVersions] = useState([])
   const [canUndo, setCanUndo] = useState(false)
   const [canRedo, setCanRedo] = useState(false)
@@ -139,12 +163,12 @@ export const BuilderPage = () => {
   ])
 
   // Dynamic in-browser multi-file compilation and bundle creation
-  const { previewSrcDoc, bundleError } = useMemo(() => {
+  const { previewSrcDoc } = useMemo(() => {
     if (projectFiles && Object.keys(projectFiles).length > 0) {
       const res = bundleMultiFileProject(projectFiles)
-      return { previewSrcDoc: res.srcDoc, bundleError: res.error }
+      return { previewSrcDoc: res.srcDoc }
     }
-    return { previewSrcDoc: projectCode.html, bundleError: null }
+    return { previewSrcDoc: projectCode.html }
   }, [projectFiles, projectCode.html])
 
   // Extract dynamic modules/sections from Specification, Files, or HTML
@@ -198,11 +222,11 @@ export const BuilderPage = () => {
       .then((status) => {
         if (active && status) {
           setAiDiagnostics(status)
-          if (status.missing_configuration && !missingLlmWarning) {
-            setMissingLlmWarning(status.missing_configuration)
+          if (status.missing_configuration) {
+            setMissingLlmWarning((prev) => prev || status.missing_configuration)
           }
-          if (status.active_provider && !aiMode) {
-            setAiMode(status.active_provider)
+          if (status.active_provider) {
+            setAiMode((prev) => prev || status.active_provider)
           }
         }
       })
@@ -258,24 +282,50 @@ export const BuilderPage = () => {
   const startBackendGeneration = (promptToRun) => {
     let cancelStream = null
     setGenerationError(null)
+    setFailedFiles([])
+    setGenerationSummary(null)
+    setStreamTelemetry({ currentFile: null, retryCount: 0, validationStatus: null, buildStatus: null })
+    setAgentTasks([])
+    setTerminalLogs([`[Orchestrator] Starting generation for: "${promptToRun.slice(0, 80)}"`])
     setIsStreaming(true)
-    setStreamProgress(10)
+    setStreamProgress(5)
     setStreamStage('analyzing')
+    setActiveAgent('planner')
     setStreamMessage('Connecting to AI Requirement Analyzer...')
 
     builderService
       .startGeneration({ prompt: promptToRun, framework: 'react' })
       .then((gen) => {
         if (gen?.generation_id) {
+          setActiveGenerationId(gen.generation_id)
           cancelStream = builderService.streamGeneration(gen.generation_id, {
             onEvent: (evt) => {
               if (evt.stage) setStreamStage(evt.stage)
+              if (evt.agent) setActiveAgent(evt.agent)
               if (typeof evt.progress === 'number') setStreamProgress(evt.progress)
-              if (evt.message) setStreamMessage(evt.message)
+              if (evt.message) {
+                setStreamMessage(evt.message)
+                setTerminalLogs((prev) => [...prev.slice(-150), evt.message])
+              }
+              if (Array.isArray(evt.tasks)) {
+                setAgentTasks(evt.tasks)
+              }
               if (evt.data?.specification) {
                 setProjectSpec(evt.data.specification)
               }
+              if (evt.generation_summary) {
+                setGenerationSummary(evt.generation_summary)
+              }
+              setStreamTelemetry((prev) => ({
+                currentFile: evt.current_file || prev.currentFile,
+                retryCount: typeof evt.retry_count === 'number' ? evt.retry_count : prev.retryCount,
+                validationStatus: evt.validation_status || prev.validationStatus,
+                buildStatus: evt.build_status || prev.buildStatus,
+              }))
               if (evt.file) {
+                if (evt.file.status === 'failed') {
+                  setFailedFiles((prev) => [...prev, evt.file])
+                }
                 setActivityItems((prev) => {
                   const last = prev[prev.length - 1]
                   if (last && last.title === 'Multi-File Code Synthesis') {
@@ -283,7 +333,7 @@ export const BuilderPage = () => {
                       ...prev.slice(0, -1),
                       {
                         ...last,
-                        tasks: [...last.tasks.slice(-6), { name: evt.file.path, time: `${evt.file.size}b` }],
+                        tasks: [...last.tasks.slice(-8), { name: evt.file.path, time: `${evt.file.size}b` }],
                       },
                     ]
                   }
@@ -299,6 +349,7 @@ export const BuilderPage = () => {
             },
             onComplete: (data) => {
               setIsStreaming(false)
+              setActiveGenerationId(null)
               setGenerationError(null)
               setStreamProgress(100)
               setStreamStage('complete')
@@ -308,6 +359,8 @@ export const BuilderPage = () => {
                 if (data.specification) setProjectSpec(data.specification)
                 if (data.ai_mode) setAiMode(data.ai_mode)
                 if (data.missing_llm_warning !== undefined) setMissingLlmWarning(data.missing_llm_warning)
+                if (data.generation_summary) setGenerationSummary(data.generation_summary)
+                if (Array.isArray(data.tasks)) setAgentTasks(data.tasks)
                 if (data.files && Object.keys(data.files).length > 0) {
                   setProjectFiles(data.files)
                 }
@@ -339,18 +392,27 @@ export const BuilderPage = () => {
                   }
                   const filtered = list.filter((p) => p.id !== entry.id)
                   localStorage.setItem(key, JSON.stringify([entry, ...filtered]))
-                } catch (_) {}
+                } catch (storageErr) {
+                  console.warn('Local cache storage notice:', storageErr)
+                }
               }
             },
             onError: (err) => {
               setIsStreaming(false)
-              setGenerationError(err?.message || 'Generation or validation failed.')
+              setActiveGenerationId(null)
+              const validationDetails = Array.isArray(err?.validationErrors) && err.validationErrors.length > 0
+                ? ` (${err.validationErrors.map((e) => `${e.field}: ${e.message}`).join('; ')})`
+                : ''
+              setGenerationError(`${err?.message || 'Generation or validation failed.'}${validationDetails}`)
             },
           })
+        } else {
+          setIsStreaming(false)
         }
       })
       .catch((err) => {
         setIsStreaming(false)
+        setActiveGenerationId(null)
         setGenerationError(err?.message || 'Unable to connect to FORMA generation backend.')
       })
 
@@ -359,44 +421,154 @@ export const BuilderPage = () => {
     }
   }
 
-  // 2. Start generation pipeline on rawPrompt change
+  // 2. Start generation pipeline ONLY for new prompt runs (not when opening saved ?project=<id>)
   useEffect(() => {
-    if (!rawPrompt) return undefined
-    const generated = generateClientProject(rawPrompt)
-    setProjectFiles(generated.files)
-    setProjectName(generated.brand)
-    setProjectCode(buildClientPreviewState(rawPrompt, generated))
+    if (!rawPrompt || projectIdParam) return undefined
+    let cleanup = null
+    const timer = setTimeout(() => {
+      const generated = generateClientProject(rawPrompt)
+      setProjectFiles(generated.files)
+      setProjectName(generated.brand)
+      setProjectCode(buildClientPreviewState(rawPrompt, generated))
+      setActivityItems([
+        {
+          title: `Submitted prompt: "${rawPrompt.slice(0, 48)}${rawPrompt.length > 48 ? '...' : ''}"`,
+          tasks: [{ name: 'Dispatching to FORMA multi-agent orchestrator...', time: 'live' }],
+        },
+      ])
+      setIframeKey((prev) => prev + 1)
+      cleanup = startBackendGeneration(rawPrompt)
+    }, 0)
+    return () => {
+      clearTimeout(timer)
+      if (cleanup) cleanup()
+    }
+  }, [rawPrompt, projectIdParam])
 
-    setActivityItems([
-      {
-        title: `Submitted prompt: "${rawPrompt.slice(0, 48)}${rawPrompt.length > 48 ? '...' : ''}"`,
-        tasks: [
-          { name: 'Dispatching to FORMA multi-stage AI pipeline...', time: 'live' },
-        ],
-      },
-    ])
-    setIframeKey((prev) => prev + 1)
-    return startBackendGeneration(rawPrompt)
-  }, [rawPrompt])
+  const handleCancelGeneration = async () => {
+    if (activeGenerationId) {
+      await builderService.cancelGeneration(activeGenerationId).catch(() => {})
+    }
+    setIsStreaming(false)
+    setStreamStage('cancelled')
+    setStreamMessage('Generation cancelled by user.')
+  }
+
+  const handleVerifyModel = async () => {
+    try {
+      const diag = await builderService.verifyActiveModel()
+      setAiDiagnostics(diag)
+      setAiMode(diag?.active_provider || aiMode)
+      const h = diag?.local_health
+      if (h) {
+        setTerminalLogs((prev) => [
+          ...prev.slice(-150),
+          h.ready
+            ? `[Model Check] ${h.model} verified in ${h.latency_ms}ms (inference OK)`
+            : `[Model Check ERROR] ${h.error}`,
+        ])
+      }
+      if (diag?.missing_configuration) setMissingLlmWarning(diag.missing_configuration)
+      else setMissingLlmWarning(null)
+    } catch (err) {
+      setGenerationError(err?.message || 'Model verification failed.')
+    }
+  }
+
+  const handleBuildWorkspace = async () => {
+    const targetId = currentProjectId || `ws-${(projectSpec?.slug || 'app').slice(0, 32)}`
+    setCurrentProjectId(targetId)
+    setIsBuildingWorkspace(true)
+    setShowTerminalLogs(true)
+    setTerminalLogs((prev) => [...prev.slice(-150), `[Build] Running real workspace build & auto-repair for '${targetId}'...`])
+    try {
+      const res = await builderService.buildWorkspace(targetId, {
+        files: projectFiles,
+        install_deps: true,
+        auto_repair: true,
+      })
+      if (res?.files) setProjectFiles(res.files)
+      if (Array.isArray(res?.build?.logs)) {
+        setTerminalLogs((prev) => [...prev.slice(-80), ...res.build.logs])
+      }
+      if (res?.success) {
+        setGenerationError(null)
+        setTerminalLogs((prev) => [...prev, `[Build] Build & validation passed (repair iterations: ${res.iterations}).`])
+      } else {
+        const errs = (res?.validation?.errors || []).map((e) => `${e.file}: ${e.error}`).join('; ')
+        setGenerationError(`Workspace build failed: ${errs}`)
+      }
+    } catch (err) {
+      setGenerationError(err?.message || 'Workspace build failed.')
+    } finally {
+      setIsBuildingWorkspace(false)
+    }
+  }
+
+  const handleToggleLiveServer = async () => {
+    const targetId = currentProjectId || `ws-${(projectSpec?.slug || 'app').slice(0, 32)}`
+    setCurrentProjectId(targetId)
+    if (liveServerUrl) {
+      await builderService.stopWorkspace(targetId).catch(() => {})
+      setLiveServerUrl(null)
+      setWorkspaceStatus(null)
+      return
+    }
+    try {
+      const st = await builderService.runWorkspace(targetId, projectFiles)
+      setWorkspaceStatus(st)
+      if (Array.isArray(st?.logs)) setTerminalLogs((prev) => [...prev.slice(-80), ...st.logs])
+      if (st?.preview_url) {
+        setLiveServerUrl(st.preview_url)
+        setIframeKey((k) => k + 1)
+      } else if (st?.last_error) {
+        setGenerationError(st.last_error)
+      }
+    } catch (err) {
+      setGenerationError(err?.message || 'Could not start isolated workspace preview server.')
+    }
+  }
 
   // Handle new modification instruction from bottom chat input or Inspector quick buttons
   const handleSubmitPrompt = async (e, overrideInstruction = null) => {
     e?.preventDefault()
     const raw = overrideInstruction !== null ? overrideInstruction : chatInput
-    if (!raw || !raw.trim()) return
+    if (!raw || !raw.trim() || isModifying || isStreaming) return
 
     const newInstruction = raw.trim()
     if (overrideInstruction === null) setChatInput('')
     setGenerationError(null)
+    setLastModification(null)
+    setIsModifying(true)
+    setModificationMessage(`Analyzing & modifying code for: "${newInstruction.slice(0, 72)}"`)
 
+    const stepId = `mod-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
     const newStep = {
+      id: stepId,
       title: `Modification request: "${newInstruction}"`,
       tasks: [
-        { name: 'Analyzing affected files & architecture...', time: 'live' },
+        { name: 'Analyzing affected files & generating updates...', status: 'in_progress', time: 'in progress' },
       ],
     }
     setActivityItems((prev) => [...prev, newStep])
+    setTerminalLogs((prev) => [...prev, `[Modify] Submitted: "${newInstruction}"`])
     setSaveStatus('saving')
+
+    const updateStepResult = (statusVal, timeLabel, taskName, extraTasks = []) => {
+      setActivityItems((prev) =>
+        prev.map((item) =>
+          item.id === stepId
+            ? {
+                ...item,
+                tasks: [
+                  { name: taskName, status: statusVal, time: timeLabel },
+                  ...extraTasks,
+                ],
+              }
+            : item
+        )
+      )
+    }
 
     // 1. Try persisted project edit if project is saved in MongoDB
     if (currentProjectId) {
@@ -406,22 +578,38 @@ export const BuilderPage = () => {
           selected_element: selectedSection ? { id: selectedSection } : null,
         })
         if (edited?.files && Object.keys(edited.files).length > 0) {
+          const modifiedPaths = Array.isArray(edited.modified_paths) ? edited.modified_paths : []
+          const summary = edited.modification_summary || 'Applied AI modifications and saved new revision.'
           setProjectFiles(edited.files)
           if (edited.html) setProjectCode((prev) => ({ ...prev, html: edited.html }))
           setSaveStatus('saved')
           setIframeKey((prev) => prev + 1)
+          const extra = modifiedPaths.length > 0
+            ? [{ name: `Updated files: ${modifiedPaths.slice(0, 4).join(', ')}${modifiedPaths.length > 4 ? ` (+${modifiedPaths.length - 4})` : ''}`, status: 'completed', time: 'synced' }]
+            : []
+          updateStepResult('completed', 'done', summary, extra)
+          setLastModification({ summary, modifiedPaths, version: edited.version })
+          setTerminalLogs((prev) => [...prev, `[Modify] Completed: ${summary}${modifiedPaths.length ? ` [${modifiedPaths.join(', ')}]` : ''}`])
+          builderService.syncWorkspace(currentProjectId, edited.files).catch(() => {})
           const hist = await projectService.getHistory(currentProjectId).catch(() => null)
           if (hist) {
             setVersions(hist)
             setCanUndo(true)
           }
+          setIsModifying(false)
+          setModificationMessage('')
           return
         }
       } catch (err) {
         // Fall through to stateless backend AI editor if guest/unsaved (401/404)
         if (err?.status && err.status !== 401 && err.status !== 404) {
+          const errMsg = err.message || 'Modification failed validation.'
           setSaveStatus('saved')
-          setGenerationError(err.message || 'Modification failed validation.')
+          setGenerationError(errMsg)
+          updateStepResult('failed', 'failed', errMsg)
+          setTerminalLogs((prev) => [...prev, `[Modify] Failed: ${errMsg}`])
+          setIsModifying(false)
+          setModificationMessage('')
           return
         }
       }
@@ -436,18 +624,41 @@ export const BuilderPage = () => {
         selected_element: selectedSection ? { id: selectedSection } : null,
       })
       if (res?.files && Object.keys(res.files).length > 0) {
+        const modifiedPaths = Array.isArray(res.modified_paths) ? res.modified_paths : []
+        const summary = res.summary || 'Applied AI modifications.'
         setProjectFiles(res.files)
         if (res.html) setProjectCode((prev) => ({ ...prev, html: res.html }))
         setSaveStatus('saved')
         setIframeKey((prev) => prev + 1)
+        const extra = modifiedPaths.length > 0
+          ? [{ name: `Updated files: ${modifiedPaths.slice(0, 4).join(', ')}${modifiedPaths.length > 4 ? ` (+${modifiedPaths.length - 4})` : ''}`, status: 'completed', time: 'synced' }]
+          : []
+        updateStepResult('completed', 'done', summary, extra)
+        setLastModification({ summary, modifiedPaths })
+        setTerminalLogs((prev) => [...prev, `[Modify] Completed: ${summary}${modifiedPaths.length ? ` [${modifiedPaths.join(', ')}]` : ''}`])
+        if (currentProjectId) {
+          builderService.syncWorkspace(currentProjectId, res.files).catch(() => {})
+        }
+        setIsModifying(false)
+        setModificationMessage('')
         return
       }
+      updateStepResult('failed', 'failed', 'AI did not return any file updates.')
     } catch (err) {
-      setGenerationError(err?.message || 'Backend AI modification failed.')
+      const errMsg = err?.message || 'Backend AI modification failed.'
+      setGenerationError(errMsg)
+      updateStepResult('failed', 'failed', errMsg)
+      setTerminalLogs((prev) => [...prev, `[Modify] Failed: ${errMsg}`])
     }
 
     setSaveStatus('saved')
+    setIsModifying(false)
+    setModificationMessage('')
   }
+
+  useEffect(() => {
+    activityBottomRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'end' })
+  }, [activityItems.length, isModifying])
 
   // Undo Handler
   const handleUndo = async () => {
@@ -500,11 +711,16 @@ export const BuilderPage = () => {
     setIframeKey((prev) => prev + 1)
   }
 
-  // Open in new tab via Blob URL
+  // Open in new tab via live server URL or bundled Blob HTML
   const handlePopout = () => {
-    const blob = new Blob([projectCode.html], { type: 'text/html' })
+    if (liveServerUrl) {
+      window.open(liveServerUrl, '_blank', 'noopener,noreferrer')
+      return
+    }
+    const doc = previewSrcDoc || projectCode.html
+    const blob = new Blob([doc], { type: 'text/html' })
     const url = URL.createObjectURL(blob)
-    window.open(url, '_blank')
+    window.open(url, '_blank', 'noopener,noreferrer')
   }
 
   // Share handler
@@ -746,23 +962,44 @@ export const BuilderPage = () => {
             {/* Scrollable Agent Activity Stream */}
             <div className="flex-1 overflow-y-auto p-4 flex flex-col gap-5 text-left">
               {activityItems.map((item, idx) => (
-                <div key={idx} className="flex flex-col gap-2">
+                <div key={item.id || idx} className="flex flex-col gap-2">
                   <div className="text-xs text-[#8F9CAE] font-medium leading-relaxed flex items-center gap-1.5">
-                    <span className="w-1.5 h-1.5 rounded-full bg-[#3867FF]" />
-                    <span>{item.title}</span>
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#3867FF] shrink-0" />
+                    <span className="break-words">{item.title}</span>
                   </div>
-                  {item.tasks.map((task, tIdx) => (
-                    <div
-                      key={tIdx}
-                      className="flex items-center justify-between text-xs text-[#F5F5F7] pl-3 py-0.5"
-                    >
-                      <div className="flex items-center gap-2 text-[#8F9CAE]">
-                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                        <span>{task.name}</span>
+                  {item.tasks.map((task, tIdx) => {
+                    const st = task.status || (task.time === 'live' ? 'in_progress' : 'completed')
+                    return (
+                      <div
+                        key={tIdx}
+                        className="flex items-start justify-between gap-2 text-xs text-[#F5F5F7] pl-3 py-0.5"
+                      >
+                        <div className="flex items-start gap-2 text-[#8F9CAE] min-w-0">
+                          {st === 'in_progress' ? (
+                            <Loader2 className="w-3.5 h-3.5 text-[#3867FF] animate-spin shrink-0 mt-0.5" />
+                          ) : st === 'failed' ? (
+                            <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+                          ) : (
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
+                          )}
+                          <span className={st === 'failed' ? 'text-rose-300 break-words' : 'break-words'}>
+                            {task.name}
+                          </span>
+                        </div>
+                        <span
+                          className={`text-[10px] font-mono shrink-0 px-1.5 py-0.5 rounded ${
+                            st === 'in_progress'
+                              ? 'bg-[#3867FF]/15 text-blue-300'
+                              : st === 'failed'
+                                ? 'bg-rose-500/15 text-rose-300'
+                                : 'text-[#55607A]'
+                          }`}
+                        >
+                          {task.time}
+                        </span>
                       </div>
-                      <span className="text-[11px] text-[#55607A] font-mono">{task.time}</span>
-                    </div>
-                  ))}
+                    )
+                  })}
                 </div>
               ))}
 
@@ -818,7 +1055,7 @@ export const BuilderPage = () => {
                   <div className="flex items-center gap-2">
                     <span
                       className={`w-2 h-2 rounded-full ${
-                        isStreaming
+                        isStreaming || isModifying
                           ? 'bg-amber-400 animate-ping'
                           : generationError
                             ? 'bg-rose-400'
@@ -828,9 +1065,13 @@ export const BuilderPage = () => {
                     <div className="text-sm font-bold text-[#F5F5F7] font-display tracking-tight">
                       {isStreaming
                         ? `Synthesizing (${streamProgress}%)`
-                        : generationError
-                          ? 'Generation Failed'
-                          : 'Website Generated'}
+                        : isModifying
+                          ? 'Applying Changes...'
+                          : generationError
+                            ? 'Action Failed'
+                            : lastModification
+                              ? 'Changes Applied'
+                              : 'Website Generated'}
                     </div>
                   </div>
                   {aiMode && (
@@ -841,51 +1082,178 @@ export const BuilderPage = () => {
                 </div>
                 {isStreaming ? (
                   <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[10px] font-mono text-[#8F9CAE]">
+                      <span>Agent: <strong className="text-[#3867FF]">{activeAgent}</strong></span>
+                      <span>{streamStage}</span>
+                    </div>
                     <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
                       <div className="h-full bg-[#3867FF] transition-all duration-300" style={{ width: `${streamProgress}%` }} />
                     </div>
                     <p className="text-[11px] font-mono text-[#8F9CAE] truncate">{streamMessage || streamStage}</p>
+                    {(streamTelemetry.currentFile || streamTelemetry.retryCount > 0) && (
+                      <div className="flex items-center justify-between text-[10px] font-mono text-[#6B768E]">
+                        <span className="truncate">{streamTelemetry.currentFile || ''}</span>
+                        {streamTelemetry.retryCount > 0 && <span className="text-amber-300 shrink-0 ml-2">Retries: {streamTelemetry.retryCount}</span>}
+                      </div>
+                    )}
+                  </div>
+                ) : isModifying ? (
+                  <div className="space-y-1.5">
+                    <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
+                      <div className="h-full w-2/3 bg-amber-400 animate-pulse rounded-full" />
+                    </div>
+                    <p className="text-[11px] font-mono text-amber-200/90 break-words">
+                      {modificationMessage || 'Applying requested code updates...'}
+                    </p>
                   </div>
                 ) : (
-                  <p className="text-xs text-[#8F9CAE] leading-relaxed">
-                    {generationError
-                      ? generationError
-                      : projectSpec
-                        ? `${projectSpec.application_category} with ${projectSpec.pages?.length || 0} pages & ${projectSpec.entities?.length || 0} data models.`
-                        : 'Synthesized dynamically from your prompt. Refine with prompts below or export the full project.'}
-                  </p>
+                  <div className="space-y-1.5">
+                    <p className="text-xs text-[#8F9CAE] leading-relaxed">
+                      {generationError
+                        ? generationError
+                        : lastModification
+                          ? lastModification.summary
+                          : projectSpec
+                            ? `${projectSpec.application_category} (${projectSpec.frontend_stack || 'react-vite'} + ${projectSpec.backend_stack || 'fastapi'}/${projectSpec.database_type || 'mongodb'}) — ${projectSpec.pages?.length || 0} pages.`
+                            : 'Synthesized dynamically from your prompt. Refine with prompts below or export the full project.'}
+                    </p>
+                    {generationSummary && (
+                      <div className="flex flex-wrap gap-1.5 pt-0.5 text-[10px] font-mono">
+                        <span className="px-2 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-300">
+                          AI: {(generationSummary.counts?.AI_GENERATED || 0) + (generationSummary.counts?.AI_REPAIRED || 0) + (generationSummary.counts?.BUILD_VERIFIED || 0) + (generationSummary.counts?.FUNCTIONALLY_TESTED || 0)}
+                        </span>
+                        {(generationSummary.baseline_fallback_count || 0) > 0 && (
+                          <span className="px-2 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-amber-300">
+                            Baseline: {generationSummary.baseline_fallback_count}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    {lastModification?.modifiedPaths?.length > 0 && !generationError && (
+                      <div className="p-2 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-[10px] font-mono text-emerald-200">
+                        Modified: {lastModification.modifiedPaths.join(', ')}
+                      </div>
+                    )}
+                  </div>
+                )}
+                {agentTasks.length > 0 && (
+                  <div className="flex flex-wrap gap-1 pt-0.5">
+                    {agentTasks.slice(0, 6).map((t) => (
+                      <span
+                        key={t.task_id}
+                        className={`text-[9px] font-mono px-1.5 py-0.5 rounded border ${
+                          t.status === 'completed'
+                            ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                            : t.status === 'in_progress'
+                              ? 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                              : t.status === 'failed'
+                                ? 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                                : 'bg-white/5 border-[#252B3A] text-[#6B768E]'
+                        }`}
+                      >
+                        {t.agent}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {failedFiles.length > 0 && (
+                  <div className="p-2 rounded-xl bg-rose-500/10 border border-rose-500/30 text-[10px] font-mono text-rose-200">
+                    Failed files: {failedFiles.map((f) => f.path).join(', ')}
+                  </div>
                 )}
                 {missingLlmWarning && (
                   <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[10px] text-amber-200 leading-relaxed">
                     {missingLlmWarning}
                   </div>
                 )}
-                <div className="flex items-center justify-end gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => startBackendGeneration(promptParam)}
-                    disabled={isStreaming}
-                    className="px-3 py-1.5 rounded-full text-xs font-medium text-[#8F9CAE] hover:text-[#F5F5F7] hover:bg-white/[0.05] transition-all cursor-pointer disabled:opacity-40"
-                    title="Regenerate project"
-                  >
-                    Regenerate
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab('code')}
-                    className="px-3.5 py-1.5 rounded-full text-xs font-medium text-[#8F9CAE] hover:text-[#F5F5F7] hover:bg-white/[0.05] transition-all cursor-pointer"
-                  >
-                    View Code
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setIsExportModalOpen(true)}
-                    className="px-4 py-1.5 rounded-full text-xs font-semibold bg-[#3867FF] hover:bg-[#4d77ff] active:scale-95 text-[#F5F5F7] shadow-md shadow-[#3867FF]/30 transition-all cursor-pointer"
-                  >
-                    Export
-                  </button>
+                <div className="flex flex-wrap items-center justify-between gap-1.5 pt-1 border-t border-[#252B3A]/60">
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={handleVerifyModel}
+                      className="px-2 py-1 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-[#252B3A] text-[10px] font-mono text-[#8F9CAE] hover:text-white cursor-pointer"
+                      title={aiDiagnostics?.active_model ? `Model: ${aiDiagnostics.active_model}` : 'Verify Ollama / AI Model'}
+                    >
+                      Verify AI
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleBuildWorkspace}
+                      disabled={isBuildingWorkspace || isStreaming}
+                      className="px-2 py-1 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-[#252B3A] text-[10px] font-mono text-[#8F9CAE] hover:text-white cursor-pointer disabled:opacity-40"
+                    >
+                      {isBuildingWorkspace ? 'Building...' : 'Build & Repair'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleToggleLiveServer}
+                      disabled={isStreaming}
+                      className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[10px] font-mono cursor-pointer ${
+                        liveServerUrl
+                          ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                          : 'bg-white/[0.04] hover:bg-white/[0.08] border-[#252B3A] text-[#8F9CAE] hover:text-white'
+                      }`}
+                    >
+                      <Play className="w-2.5 h-2.5" />
+                      <span>{liveServerUrl ? 'Stop Server' : 'Run Server'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowTerminalLogs((v) => !v)}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-[#252B3A] text-[10px] font-mono text-[#8F9CAE] hover:text-white cursor-pointer"
+                    >
+                      <Terminal className="w-2.5 h-2.5" />
+                      <span>Logs ({terminalLogs.length})</span>
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-1.5 ml-auto">
+                    {isStreaming && (
+                      <button
+                        type="button"
+                        onClick={handleCancelGeneration}
+                        className="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-rose-500/20 text-rose-300 border border-rose-500/40 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => startBackendGeneration(promptParam)}
+                      disabled={isStreaming}
+                      className="px-2.5 py-1 rounded-full text-xs font-medium text-[#8F9CAE] hover:text-[#F5F5F7] hover:bg-white/[0.05] transition-all cursor-pointer disabled:opacity-40"
+                      title="Regenerate project"
+                    >
+                      Regenerate
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('code')}
+                      className="px-2.5 py-1 rounded-full text-xs font-medium text-[#8F9CAE] hover:text-[#F5F5F7] hover:bg-white/[0.05] transition-all cursor-pointer"
+                    >
+                      Code
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setIsExportModalOpen(true)}
+                      className="px-3 py-1 rounded-full text-xs font-semibold bg-[#3867FF] hover:bg-[#4d77ff] active:scale-95 text-[#F5F5F7] shadow-md shadow-[#3867FF]/30 transition-all cursor-pointer"
+                    >
+                      Export
+                    </button>
+                  </div>
                 </div>
+                {showTerminalLogs && (
+                  <div className="p-2.5 rounded-xl bg-[#080B14] border border-[#252B3A] max-h-36 overflow-y-auto font-mono text-[10px] text-emerald-300/90 space-y-0.5">
+                    {terminalLogs.length === 0 ? (
+                      <div className="text-[#6B768E]">No terminal logs yet.</div>
+                    ) : (
+                      terminalLogs.slice(-30).map((line, i) => (
+                        <div key={i} className="break-all">{line}</div>
+                      ))
+                    )}
+                  </div>
+                )}
               </div>
+              <div ref={activityBottomRef} />
             </div>
 
             {/* Bottom Prompt Studio Input */}
@@ -942,11 +1310,15 @@ export const BuilderPage = () => {
 
                     <button
                       type="submit"
-                      disabled={!chatInput.trim()}
+                      disabled={!chatInput.trim() || isModifying || isStreaming}
                       className="w-7 h-7 rounded-full bg-[#3867FF] hover:bg-[#4d77ff] disabled:opacity-30 disabled:cursor-not-allowed text-[#F5F5F7] flex items-center justify-center transition-all cursor-pointer shadow-sm shadow-[#3867FF]/30 active:scale-95"
-                      title="Send instruction"
+                      title={isModifying ? 'Applying changes...' : 'Send instruction'}
                     >
-                      <ArrowUp className="w-3.5 h-3.5 stroke-[2.5]" />
+                      {isModifying ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <ArrowUp className="w-3.5 h-3.5 stroke-[2.5]" />
+                      )}
                     </button>
                   </div>
                 </div>
@@ -980,20 +1352,46 @@ export const BuilderPage = () => {
                     : 'w-full'
                 }`}
               >
-                {isStreaming && (
+                {(isStreaming || isModifying) && (
                   <div className="absolute inset-0 z-20 bg-[#080B14]/85 backdrop-blur-md flex flex-col items-center justify-center p-6 text-center gap-3">
                     <div className="w-10 h-10 rounded-full border-2 border-[#3867FF] border-t-transparent animate-spin" />
-                    <div className="text-sm font-bold text-white font-display">Synthesizing Application ({streamProgress}%)</div>
-                    <p className="text-xs font-mono text-[#8F9CAE] max-w-md">{streamMessage || streamStage}</p>
+                    <div className="text-sm font-bold text-white font-display">
+                      {isStreaming ? `Synthesizing Application (${streamProgress}%)` : 'Applying Requested Changes...'}
+                    </div>
+                    <p className="text-xs font-mono text-[#8F9CAE] max-w-md">
+                      {isStreaming ? (streamMessage || streamStage) : modificationMessage}
+                    </p>
                   </div>
                 )}
-                <iframe
-                  key={iframeKey}
-                  title="FORMA Live Canvas"
-                  srcDoc={previewSrcDoc}
-                  className="w-full h-full border-0 bg-transparent"
-                  sandbox="allow-scripts allow-forms allow-same-origin allow-modals"
-                />
+                {liveServerUrl ? (
+                  <div className="flex flex-col flex-1 h-full">
+                    <div className="px-3 py-1.5 bg-[#0A0E1A] border-b border-[#252B3A] flex items-center justify-between text-[11px] font-mono text-emerald-300">
+                      <span className="truncate">Isolated Preview Server Running ({workspaceStatus?.mode || 'sandbox'}) &bull; {liveServerUrl}</span>
+                      <button
+                        type="button"
+                        onClick={() => setLiveServerUrl(null)}
+                        className="text-[#8F9CAE] hover:text-white cursor-pointer shrink-0 ml-3"
+                      >
+                        Switch to In-Browser Bundle
+                      </button>
+                    </div>
+                    <iframe
+                      key={`live-${iframeKey}`}
+                      title="FORMA Live Workspace Server"
+                      src={liveServerUrl}
+                      className="w-full flex-1 border-0 bg-transparent"
+                      sandbox="allow-scripts allow-forms allow-same-origin allow-modals"
+                    />
+                  </div>
+                ) : (
+                  <iframe
+                    key={iframeKey}
+                    title="FORMA Live Canvas"
+                    srcDoc={previewSrcDoc}
+                    className="w-full h-full border-0 bg-transparent"
+                    sandbox="allow-scripts allow-forms allow-same-origin allow-modals"
+                  />
+                )}
               </div>
             </div>
           )}
@@ -1041,7 +1439,7 @@ export const BuilderPage = () => {
                   <h3 className="text-sm font-semibold text-[#F5F5F7]">Synthesis Blueprint</h3>
                   <div className="grid grid-cols-2 gap-3 text-xs font-mono text-[#8F9CAE]">
                     <div>Category: <span className="text-[#F5F5F7]">{projectSpec?.application_category || projectCode.category}</span></div>
-                    <div>Layout: <span className="text-[#F5F5F7]">{projectSpec?.ui_preferences?.layout_style || 'Responsive Fluid'}</span></div>
+                    <div>Layout: <span className="text-[#F5F5F7]">{formatLayoutStyleLabel(projectSpec?.ui_preferences?.layout_style)}</span></div>
                     <div>Frontend: <span className="text-[#F5F5F7]">{projectSpec?.frontend_framework || 'React 19 + Tailwind CSS'}</span></div>
                     <div>Files: <span className="text-[#F5F5F7]">{Object.keys(projectFiles || {}).length} generated files</span></div>
                   </div>

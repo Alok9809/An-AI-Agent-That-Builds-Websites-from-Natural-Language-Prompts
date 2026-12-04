@@ -8,10 +8,7 @@ import {
   Layers,
   Code2,
   FileText,
-  ExternalLink,
   CheckCircle2,
-  Terminal,
-  Globe,
 } from 'lucide-react'
 
 export const ExportModal = ({
@@ -24,7 +21,6 @@ export const ExportModal = ({
   projectName = 'forma-website',
   prompt = 'AI Generated Website',
 }) => {
-  const [activeTab, setActiveTab] = useState('download') // 'download' | 'deploy'
   const [isZipping, setIsZipping] = useState(false)
   const [downloadSuccess, setDownloadSuccess] = useState(false)
 
@@ -137,7 +133,7 @@ export const ExportModal = ({
         onClick={(e) => e.stopPropagation()}
         role="dialog"
         aria-modal="true"
-        aria-label="Export and Deploy website"
+        aria-label="Export website"
       >
         {/* Header */}
         <div className="flex items-center justify-between pb-4 border-b border-[rgba(244,240,232,0.08)]">
@@ -147,10 +143,10 @@ export const ExportModal = ({
             </div>
             <div className="flex flex-col">
               <h2 className="text-lg sm:text-xl font-bold text-white font-display">
-                Export &amp; Deploy Website
+                Export Website
               </h2>
               <span className="text-xs text-[#9c978e]">
-                Download production-ready source code or deploy to the cloud
+                Download production-ready source code
               </span>
             </div>
           </div>
@@ -164,107 +160,100 @@ export const ExportModal = ({
           </button>
         </div>
 
-        {/* Tab Navigation */}
-        <div className="flex items-center gap-2 p-1 rounded-xl bg-[#09090b] border border-[rgba(244,240,232,0.06)] w-fit">
-          <button
-            type="button"
-            onClick={() => setActiveTab('download')}
-            className={`flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
-              activeTab === 'download'
-                ? 'bg-[#ff6326] text-white shadow-sm'
-                : 'text-[#9c978e] hover:text-[#fbf9f5]'
-            }`}
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>Download .ZIP</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('deploy')}
-            className={`flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
-              activeTab === 'deploy'
-                ? 'bg-[#ff6326] text-white shadow-sm'
-                : 'text-[#9c978e] hover:text-[#fbf9f5]'
-            }`}
-          >
-            <Globe className="w-3.5 h-3.5" />
-            <span>Deploy Integrations</span>
-          </button>
-        </div>
-
-        {/* Tab 1: Download .zip */}
-        {activeTab === 'download' && (
+        {/* Download .zip Manifest */}
+        {(() => {
+          const multiEntries = files && Object.keys(files).length > 0 ? Object.entries(files) : null
+          return (
           <div className="flex flex-col gap-5 animate-fadeIn">
             {/* Manifest List */}
             <div className="flex flex-col gap-2">
               <span className="text-[11px] font-mono uppercase tracking-wider text-[#635f58] font-semibold">
-                Bundle Manifest (4 Files)
+                {multiEntries ? `Project Archive (${multiEntries.length} Files)` : 'Bundle Manifest (4 Files)'}
               </span>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <div className="p-3 rounded-xl bg-[#14141a] border border-[rgba(244,240,232,0.06)] flex items-center justify-between">
-                  <div className="flex items-center gap-2.5">
-                    <FileCode className="w-4 h-4 text-rose-400" />
-                    <div className="flex flex-col">
-                      <span className="text-xs font-mono font-semibold text-white">index.html</span>
-                      <span className="text-[10px] text-[#9c978e]">Document Structure</span>
+              {multiEntries ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-56 overflow-y-auto pr-1">
+                  {multiEntries.map(([fpath, fcontent]) => (
+                    <div key={fpath} className="p-2.5 rounded-xl bg-[#14141a] border border-[rgba(244,240,232,0.06)] flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <FileCode className="w-3.5 h-3.5 text-[#3867FF] shrink-0" />
+                        <span className="text-[11px] font-mono text-white truncate">{fpath}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadSingle(fpath.split('/').pop() || 'file.txt', fcontent, 'text/plain')}
+                        className="text-[10px] text-[#ff6326] hover:underline cursor-pointer shrink-0"
+                      >
+                        Download
+                      </button>
                     </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => handleDownloadSingle('index.html', html, 'text/html')}
-                    className="text-[11px] text-[#ff6326] hover:underline cursor-pointer"
-                  >
-                    Download
-                  </button>
+                  ))}
                 </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div className="p-3 rounded-xl bg-[#14141a] border border-[rgba(244,240,232,0.06)] flex items-center justify-between">
+                    <div className="flex items-center gap-2.5">
+                      <FileCode className="w-4 h-4 text-rose-400" />
+                      <div className="flex flex-col">
+                        <span className="text-xs font-mono font-semibold text-white">index.html</span>
+                        <span className="text-[10px] text-[#9c978e]">Document Structure</span>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadSingle('index.html', html, 'text/html')}
+                      className="text-[11px] text-[#ff6326] hover:underline cursor-pointer"
+                    >
+                      Download
+                    </button>
+                  </div>
 
-                <div className="p-3 rounded-xl bg-[#14141a] border border-[rgba(244,240,232,0.06)] flex items-center justify-between">
-                  <div className="flex items-center gap-2.5">
-                    <Layers className="w-4 h-4 text-cyan-400" />
-                    <div className="flex flex-col">
-                      <span className="text-xs font-mono font-semibold text-white">style.css</span>
-                      <span className="text-[10px] text-[#9c978e]">Stylesheet &amp; Themes</span>
+                  <div className="p-3 rounded-xl bg-[#14141a] border border-[rgba(244,240,232,0.06)] flex items-center justify-between">
+                    <div className="flex items-center gap-2.5">
+                      <Layers className="w-4 h-4 text-cyan-400" />
+                      <div className="flex flex-col">
+                        <span className="text-xs font-mono font-semibold text-white">style.css</span>
+                        <span className="text-[10px] text-[#9c978e]">Stylesheet &amp; Themes</span>
+                      </div>
                     </div>
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadSingle('style.css', css, 'text/css')}
+                      className="text-[11px] text-[#ff6326] hover:underline cursor-pointer"
+                    >
+                      Download
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => handleDownloadSingle('style.css', css, 'text/css')}
-                    className="text-[11px] text-[#ff6326] hover:underline cursor-pointer"
-                  >
-                    Download
-                  </button>
-                </div>
 
-                <div className="p-3 rounded-xl bg-[#14141a] border border-[rgba(244,240,232,0.06)] flex items-center justify-between">
-                  <div className="flex items-center gap-2.5">
-                    <Code2 className="w-4 h-4 text-amber-400" />
-                    <div className="flex flex-col">
-                      <span className="text-xs font-mono font-semibold text-white">script.js</span>
-                      <span className="text-[10px] text-[#9c978e]">Interactivity Scripts</span>
+                  <div className="p-3 rounded-xl bg-[#14141a] border border-[rgba(244,240,232,0.06)] flex items-center justify-between">
+                    <div className="flex items-center gap-2.5">
+                      <Code2 className="w-4 h-4 text-amber-400" />
+                      <div className="flex flex-col">
+                        <span className="text-xs font-mono font-semibold text-white">script.js</span>
+                        <span className="text-[10px] text-[#9c978e]">Interactivity Scripts</span>
+                      </div>
                     </div>
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadSingle('script.js', js, 'application/javascript')}
+                      className="text-[11px] text-[#ff6326] hover:underline cursor-pointer"
+                    >
+                      Download
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => handleDownloadSingle('script.js', js, 'application/javascript')}
-                    className="text-[11px] text-[#ff6326] hover:underline cursor-pointer"
-                  >
-                    Download
-                  </button>
-                </div>
 
-                <div className="p-3 rounded-xl bg-[#14141a] border border-[rgba(244,240,232,0.06)] flex items-center justify-between">
-                  <div className="flex items-center gap-2.5">
-                    <FileText className="w-4 h-4 text-[#9c978e]" />
-                    <div className="flex flex-col">
-                      <span className="text-xs font-mono font-semibold text-white">README.md</span>
-                      <span className="text-[10px] text-[#9c978e]">Deployment Guide</span>
+                  <div className="p-3 rounded-xl bg-[#14141a] border border-[rgba(244,240,232,0.06)] flex items-center justify-between">
+                    <div className="flex items-center gap-2.5">
+                      <FileText className="w-4 h-4 text-[#9c978e]" />
+                      <div className="flex flex-col">
+                        <span className="text-xs font-mono font-semibold text-white">README.md</span>
+                        <span className="text-[10px] text-[#9c978e]">Deployment Guide</span>
+                      </div>
                     </div>
+                    <span className="text-[10px] text-[#635f58] font-mono">Included</span>
                   </div>
-                  <span className="text-[10px] text-[#635f58] font-mono">Included</span>
                 </div>
-              </div>
+              )}
             </div>
 
             {/* Primary Download Button */}
@@ -300,82 +289,8 @@ export const ExportModal = ({
               </button>
             </div>
           </div>
-        )}
-
-        {/* Tab 2: Deploy Integrations */}
-        {activeTab === 'deploy' && (
-          <div className="flex flex-col gap-4 animate-fadeIn">
-            {/* Vercel Integration Card */}
-            <div className="p-4 sm:p-5 rounded-2xl bg-[#14141a] border border-[rgba(244,240,232,0.08)] flex flex-col gap-3">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-3">
-                  <div className="w-8 h-8 rounded-lg bg-black border border-white/20 flex items-center justify-center text-white">
-                    <svg viewBox="0 0 24 24" fill="currentColor" className="w-4 h-4">
-                      <path d="M12 2L2 20h20L12 2z" />
-                    </svg>
-                  </div>
-                  <div className="flex flex-col">
-                    <h3 className="text-sm font-bold text-white">Deploy to Vercel</h3>
-                    <span className="text-[11px] text-[#9c978e]">Instant serverless deployment with automatic HTTPS</span>
-                  </div>
-                </div>
-
-                <a
-                  href="https://vercel.com/new"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-white text-black hover:bg-neutral-200 transition-colors"
-                >
-                  <span>Open Vercel</span>
-                  <ExternalLink className="w-3 h-3" />
-                </a>
-              </div>
-
-              {/* CLI Instruction Box */}
-              <div className="p-3 rounded-xl bg-[#09090b] border border-white/5 flex items-center justify-between font-mono text-xs text-[#dcd7ce]">
-                <div className="flex items-center gap-2">
-                  <Terminal className="w-3.5 h-3.5 text-[#ff6326]" />
-                  <span>npx vercel deploy</span>
-                </div>
-                <span className="text-[10px] text-[#635f58]">CLI</span>
-              </div>
-            </div>
-
-            {/* Netlify Integration Card */}
-            <div className="p-4 sm:p-5 rounded-2xl bg-[#14141a] border border-[rgba(244,240,232,0.08)] flex flex-col gap-3">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-3">
-                  <div className="w-8 h-8 rounded-lg bg-[#00ad9f]/20 border border-[#00ad9f]/40 flex items-center justify-center text-[#00ad9f]">
-                    <Globe className="w-4 h-4" />
-                  </div>
-                  <div className="flex flex-col">
-                    <h3 className="text-sm font-bold text-white">Deploy to Netlify (Drag &amp; Drop)</h3>
-                    <span className="text-[11px] text-[#9c978e]">Drop the downloaded .zip into Netlify Drop for instant live URL</span>
-                  </div>
-                </div>
-
-                <a
-                  href="https://app.netlify.com/drop"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#00ad9f] text-white hover:bg-[#00c4b4] transition-colors"
-                >
-                  <span>Netlify Drop</span>
-                  <ExternalLink className="w-3 h-3" />
-                </a>
-              </div>
-
-              {/* CLI Instruction Box */}
-              <div className="p-3 rounded-xl bg-[#09090b] border border-white/5 flex items-center justify-between font-mono text-xs text-[#dcd7ce]">
-                <div className="flex items-center gap-2">
-                  <Terminal className="w-3.5 h-3.5 text-[#00ad9f]" />
-                  <span>npx netlify deploy --prod</span>
-                </div>
-                <span className="text-[10px] text-[#635f58]">CLI</span>
-              </div>
-            </div>
-          </div>
-        )}
+          )
+        })()}
       </div>
     </div>
   )

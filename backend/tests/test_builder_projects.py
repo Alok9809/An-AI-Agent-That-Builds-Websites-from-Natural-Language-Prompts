@@ -38,6 +38,8 @@ def offline_provider(monkeypatch):
     unconfigured = UnconfiguredAIProvider()
     for mod_path in (
         "app.services.ai_provider.get_ai_provider",
+        "app.services.ai_builder_service.get_ai_provider",
+        "app.services.agent_orchestrator.get_ai_provider",
         "app.services.prompt_analyzer.get_ai_provider",
         "app.services.architecture_planner.get_ai_provider",
         "app.services.code_generator.get_ai_provider",
