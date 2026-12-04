@@ -4,8 +4,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.auth import router as auth_router
 from app.api.builder import builder_router, router as generations_router
 from app.api.projects import router as projects_router
+from app.api.workspaces import router as workspaces_router
 from app.core.config import settings
 from app.db.mongodb import db_manager
+from app.services.sandbox_runner import sandbox_runner
 
 
 @asynccontextmanager
@@ -13,7 +15,9 @@ async def lifespan(app: FastAPI):
     # Startup: Connect to MongoDB Atlas / Local
     await db_manager.connect()
     yield
-    # Shutdown: Close database connections
+    # Shutdown: Stop active sandboxed preview/backend runtimes & close DB
+    for active_id in list(sandbox_runner._runtimes.keys()):
+        await sandbox_runner.stop_project(active_id)
     await db_manager.close()
 
 
@@ -29,7 +33,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.ALLOWED_ORIGINS,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
     expose_headers=["Set-Cookie"],
 )
@@ -39,6 +43,7 @@ app.include_router(auth_router)
 app.include_router(projects_router)
 app.include_router(generations_router)
 app.include_router(builder_router)
+app.include_router(workspaces_router)
 
 
 @app.get("/")

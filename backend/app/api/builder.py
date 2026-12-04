@@ -10,7 +10,7 @@ from app.schemas.projects import (
     GenerationStatusResponse,
 )
 from app.services.ai_builder_service import ai_builder_service
-from app.services.ai_provider import get_provider_diagnostics
+from app.services.ai_provider import get_provider_diagnostics_async
 from app.services.auth_service import auth_service
 
 router = APIRouter(prefix="/api/generations", tags=["generations"])
@@ -78,6 +78,7 @@ async def get_generation_status(generation_id: str):
 @router.get("/{generation_id}/stream")
 async def stream_generation(
     generation_id: str,
+    request: Request,
     current_user: Optional[dict] = Depends(get_optional_user),
 ):
     """Server-Sent Events endpoint streaming real-time website synthesis progress."""
@@ -99,6 +100,9 @@ async def stream_generation(
                 user_id=user_id,
                 project_id=record.get("project_id"),
             ):
+                if await request.is_disconnected():
+                    ai_builder_service.cancel_generation(generation_id)
+                    break
                 payload = json.dumps(event, default=str)
                 yield f"data: {payload}\n\n"
         except Exception as e:
@@ -128,9 +132,15 @@ builder_router = APIRouter(prefix="/api/builder", tags=["builder"])
 
 
 @builder_router.get("/status")
-def get_builder_ai_status():
-    """Returns AI Provider diagnostic info for dashboard HUD."""
-    return get_provider_diagnostics()
+async def get_builder_ai_status(verify_inference: bool = False):
+    """Returns live AI Provider diagnostic info & Ollama model reachability."""
+    return await get_provider_diagnostics_async(verify_inference=verify_inference)
+
+
+@builder_router.post("/verify-model")
+async def verify_active_model():
+    """Explicitly verifies Ollama/model connectivity AND live inference response."""
+    return await get_provider_diagnostics_async(verify_inference=True)
 
 
 @builder_router.post("/edit")

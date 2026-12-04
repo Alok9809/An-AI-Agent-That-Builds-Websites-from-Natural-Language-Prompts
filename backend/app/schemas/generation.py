@@ -1,5 +1,63 @@
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Tuple
 from pydantic import BaseModel, Field
+
+VALID_LAYOUT_STYLES: Tuple[str, ...] = (
+    "sidebar_workspace",
+    "topbar_storefront",
+    "hybrid_portal",
+    "editorial_showcase",
+)
+VALID_THEME_MODES: Tuple[str, ...] = ("dark", "light")
+VALID_DENSITIES: Tuple[str, ...] = ("compact", "balanced", "spacious")
+VALID_FILE_LAYERS: Tuple[str, ...] = (
+    "config",
+    "style",
+    "data",
+    "service",
+    "hook",
+    "component",
+    "page",
+    "entry",
+    "backend",
+    "startup",
+    "test",
+    "docs",
+)
+FILE_GENERATION_STATUSES: Tuple[str, ...] = (
+    "AI_GENERATED",
+    "BASELINE_GENERATED",
+    "AI_REPAIRED",
+    "BUILD_VERIFIED",
+    "FUNCTIONALLY_TESTED",
+    "FAILED",
+)
+
+
+class SpecificationValidationError(ValueError):
+    """Raised when LLM specification generation fails validation after repair and retry."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider: str = "unknown",
+        attempts: int = 1,
+        validation_errors: Optional[List[Dict[str, Any]]] = None,
+    ):
+        super().__init__(message)
+        self.message = message
+        self.provider = provider
+        self.attempts = attempts
+        self.validation_errors = validation_errors or []
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "error_type": "SpecificationValidationError",
+            "message": self.message,
+            "provider": self.provider,
+            "attempts": self.attempts,
+            "validation_errors": self.validation_errors,
+        }
 
 
 class RoleSpec(BaseModel):
@@ -115,6 +173,7 @@ class ProjectSpecification(BaseModel):
     slug: str
     tagline: str
     description: str
+    project_objective: str = ""
     application_category: str
     target_users: List[str] = Field(default_factory=list)
     roles: List[RoleSpec] = Field(default_factory=list)
@@ -125,8 +184,14 @@ class ProjectSpecification(BaseModel):
     color_palette: ColorPaletteSpec = Field(default_factory=ColorPaletteSpec)
     typography: TypographySpec = Field(default_factory=TypographySpec)
     navigation_structure: NavigationStructureSpec = Field(default_factory=NavigationStructureSpec)
+    frontend_stack: Literal["react-vite", "html-js"] = "react-vite"
+    backend_stack: Literal["node-express", "fastapi", "none"] = "fastapi"
+    database_type: Literal["mongodb", "postgresql", "mysql", "sqlite", "none"] = "mongodb"
     frontend_framework: str = "React 19 + Vite + Tailwind CSS"
     backend_framework: str = "FastAPI (Python 3.12)"
+    integrations: List[str] = Field(default_factory=list)
+    business_logic_rules: List[str] = Field(default_factory=list)
+    functional_requirements: List[str] = Field(default_factory=list)
     database_requirements: List[DatabaseCollectionSpec] = Field(default_factory=list)
     api_requirements: List[APIEndpointSpec] = Field(default_factory=list)
     auth_requirements: AuthRequirementsSpec = Field(default_factory=AuthRequirementsSpec)
@@ -139,18 +204,52 @@ class ProjectSpecification(BaseModel):
 
 class PlannedFileSpec(BaseModel):
     path: str
-    layer: Literal["config", "style", "data", "service", "hook", "component", "page", "entry", "backend", "docs"] = "component"
+    layer: Literal["config", "style", "data", "service", "hook", "component", "page", "entry", "backend", "startup", "test", "docs"] = "component"
     purpose: str
     depends_on: List[str] = Field(default_factory=list)
     exports: List[str] = Field(default_factory=list)
+    required_imports: List[str] = Field(default_factory=list)
+    related_entities: List[str] = Field(default_factory=list)
+    related_apis: List[str] = Field(default_factory=list)
 
 
 class ArchitecturePlan(BaseModel):
     project_name: str
     slug: str
     layout_shell: Literal["sidebar_workspace", "topbar_storefront", "hybrid_portal", "editorial_showcase"]
+    frontend_stack: Literal["react-vite", "html-js"] = "react-vite"
+    backend_stack: Literal["node-express", "fastapi", "none"] = "fastapi"
+    database_type: Literal["mongodb", "postgresql", "mysql", "sqlite", "none"] = "mongodb"
     include_backend: bool = True
     directories: List[str] = Field(default_factory=list)
     planned_files: List[PlannedFileSpec] = Field(default_factory=list)
+    implementation_order: List[str] = Field(default_factory=list)
+    topological_order: List[str] = Field(default_factory=list)
+    dependencies: Dict[str, List[str]] = Field(default_factory=dict)
+    dependency_health: Dict[str, Any] = Field(default_factory=dict)
+    api_contracts: List[Dict[str, Any]] = Field(default_factory=list)
+    database_schemas: List[Dict[str, Any]] = Field(default_factory=list)
     shared_state_design: str = ""
     api_integration_notes: str = ""
+
+
+class FileOperation(BaseModel):
+    operation: Literal["create_file", "update_file", "delete_file", "create_directory", "rename_file"]
+    path: str = Field(..., min_length=1)
+    content: Optional[str] = None
+    new_path: Optional[str] = None
+    reason: Optional[str] = None
+
+
+class FileOperationBatch(BaseModel):
+    summary: str = ""
+    operations: List[FileOperation] = Field(default_factory=list)
+
+
+class AgentTaskSpec(BaseModel):
+    task_id: str
+    agent: Literal["planner", "architecture", "frontend", "backend", "integration", "debugging", "testing"]
+    title: str
+    status: Literal["pending", "in_progress", "completed", "failed", "skipped"] = "pending"
+    target_files: List[str] = Field(default_factory=list)
+    error: Optional[str] = None

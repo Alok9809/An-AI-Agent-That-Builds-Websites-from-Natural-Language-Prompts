@@ -1,6 +1,9 @@
+from pathlib import Path
 from typing import List, Optional
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_REPO_ROOT_WORKSPACES = str((Path(__file__).resolve().parents[3] / "workspaces").resolve())
 
 
 class Settings(BaseSettings):
@@ -64,8 +67,8 @@ class Settings(BaseSettings):
     SMTP_FROM_EMAIL: str = "noreply@forma.ai"
     SMTP_TLS: bool = True
 
-    # AI Provider Integration (Groq, Hugging Face, Google Gemini, OpenAI, Local OpenAI-compatible)
-    AI_PROVIDER: str = "auto"  # 'auto', 'groq', 'huggingface', 'gemini', 'openai', or 'local_llm'
+    # AI Provider Integration (Local Ollama / Groq / Hugging Face / Google Gemini / OpenAI)
+    AI_PROVIDER: str = "auto"  # 'auto', 'local_llm', 'ollama', 'groq', 'huggingface', 'gemini', or 'openai'
     GROQ_API_KEY: Optional[str] = None
     GROQ_MODEL: str = "llama-3.3-70b-versatile"
     HUGGINGFACE_API_KEY: Optional[str] = None
@@ -76,9 +79,27 @@ class Settings(BaseSettings):
     OPENAI_API_KEY: Optional[str] = None
     OPENAI_MODEL: str = "gpt-4o-mini"
     LLM_BASE_URL: Optional[str] = None
-    LLM_LOCAL_MODEL: str = "qwen2.5-coder:14b"
+    LLM_LOCAL_MODEL: str = "qwen2.5-coder:7b"
     AI_MAX_RETRIES: int = 2
-    AI_TIMEOUT_SECONDS: int = 60
+    AI_TIMEOUT_SECONDS: int = 120
+    LOCAL_LLM_TIMEOUT_SECONDS: int = 300
+    LOCAL_LLM_MAX_CONTEXT_CHARS: int = 24000
+    AI_TEMPERATURE: float = 0.25
+    AI_NUM_CTX: Optional[int] = None  # None preserves Ollama Modelfile num_ctx; set integer to override
+    AI_MAX_OUTPUT_TOKENS: Optional[int] = None  # None preserves Modelfile num_predict/default
+    AI_GENERATION_CONCURRENCY: int = 2
+    AI_LOCAL_CONCURRENCY: int = 1
+    AI_PLAN_ARCHITECTURE_WITH_LOCAL_LLM: bool = True
+    AI_ENABLE_BACKEND_LLM: bool = True
+    AI_ENABLE_INTEGRATION_AGENT: bool = True
+
+    # Autonomous Workspace & Sandbox Execution
+    WORKSPACES_DIR: str = _REPO_ROOT_WORKSPACES
+    SANDBOX_MODE: str = "auto"  # 'auto', 'docker', or 'local_restricted'
+    SANDBOX_INSTALL_TIMEOUT_SECONDS: int = 180
+    SANDBOX_BUILD_TIMEOUT_SECONDS: int = 120
+    MAX_REPAIR_ITERATIONS: int = 3
+    RUN_LIVE_BUILD_VALIDATION: bool = False  # Overridden per-request or true in workspace build endpoints
 
     # Google OAuth
     GOOGLE_CLIENT_ID: Optional[str] = None
@@ -100,6 +121,5 @@ class Settings(BaseSettings):
     @property
     def cookie_secure_effective(self) -> bool:
         return True if self.is_production else self.COOKIE_SECURE
-
 
 settings = Settings()

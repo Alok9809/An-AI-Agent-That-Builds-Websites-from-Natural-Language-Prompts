@@ -1,7 +1,6 @@
 import React, { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { FormaLogo } from '../ui/FormaLogo'
-import { ShinyText } from '../motion/ShinyText'
 import { ArrowRight, Menu, X, Sparkles } from 'lucide-react'
 
 export const LandingNavbar = ({ activeSection = 'hero', onNavigate }) => {
@@ -54,15 +53,6 @@ export const LandingNavbar = ({ activeSection = 'hero', onNavigate }) => {
               </a>
             )
           })}
-          <a
-            href="#components"
-            onClick={(e) => handleNavClick(e, 'components')}
-            className="hover:text-white transition-colors flex items-center gap-1 cursor-pointer"
-          >
-            <ShinyText baseColor="rgba(255,255,255,0.4)" shimmerColor="#ffffff">
-              Design System
-            </ShinyText>
-          </a>
         </div>
 
         {/* Right CTA Actions */}
@@ -108,13 +98,6 @@ export const LandingNavbar = ({ activeSection = 'hero', onNavigate }) => {
               {item.label}
             </a>
           ))}
-          <a
-            href="#components"
-            onClick={(e) => handleNavClick(e, 'components')}
-            className="text-sm text-neutral-300 hover:text-white py-1"
-          >
-            Design System
-          </a>
           <div className="pt-3 border-t border-white/10 flex flex-col gap-2">
             <Link
               to="/login"

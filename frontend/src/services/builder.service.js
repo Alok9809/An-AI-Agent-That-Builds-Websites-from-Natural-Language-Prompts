@@ -32,7 +32,12 @@ export const builderService = {
           if (onComplete) onComplete(data.data)
         } else if (data.stage === 'error' || data.stage === 'cancelled') {
           eventSource.close()
-          if (onError) onError(new Error(data.message || 'Generation failed'))
+          if (onError) {
+            const errObj = new Error(data.message || 'Generation failed')
+            errObj.data = data.data || null
+            errObj.validationErrors = data.data?.validation_errors || []
+            onError(errObj)
+          }
         }
       } catch (err) {
         console.error('Failed to parse SSE payload:', err, e.data)
@@ -58,10 +63,48 @@ export const builderService = {
   },
 
   /**
-   * Queries diagnostic info about backend AI engine (Groq/HuggingFace/Gemini/OpenAI/Fallback).
+   * Queries diagnostic info about backend AI engine (Local Ollama / Groq / HuggingFace / Gemini / OpenAI).
    */
-  async getBuilderStatus() {
-    return api.get('/api/builder/status')
+  async getBuilderStatus(verifyInference = false) {
+    const qs = verifyInference ? '?verify_inference=true' : ''
+    return api.get(`/api/builder/status${qs}`)
+  },
+
+  /**
+   * Runs a real inference probe against the active local Ollama or configured AI model.
+   */
+  async verifyActiveModel() {
+    return api.post('/api/builder/verify-model', {})
+  },
+
+  /**
+   * Executes real workspace build + autonomous repair in the isolated sandbox.
+   */
+  async buildWorkspace(projectId, { files = null, install_deps = true, auto_repair = true } = {}) {
+    return api.post(`/api/workspaces/${projectId}/build`, {
+      files,
+      install_deps,
+      auto_repair,
+    })
+  },
+
+  /**
+   * Starts isolated frontend/backend dev servers for live workspace preview.
+   */
+  async runWorkspace(projectId, files = null) {
+    return api.post(`/api/workspaces/${projectId}/run`, files ? { files } : {})
+  },
+
+  async stopWorkspace(projectId) {
+    return api.post(`/api/workspaces/${projectId}/stop`, {})
+  },
+
+  async getWorkspaceStatus(projectId) {
+    return api.get(`/api/workspaces/${projectId}/status`)
+  },
+
+  async syncWorkspace(projectId, files) {
+    return api.post(`/api/workspaces/${projectId}/sync`, { files })
   },
 
   /**

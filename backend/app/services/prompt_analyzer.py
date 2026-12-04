@@ -5,6 +5,9 @@ import logging
 import re
 from typing import Any, Dict, List, Optional
 
+from pydantic import ValidationError
+
+from app.core.config import settings
 from app.schemas.generation import (
     APIEndpointSpec,
     AuthRequirementsSpec,
@@ -19,35 +22,118 @@ from app.schemas.generation import (
     ProjectSpecification,
     ResponsiveDesignSpec,
     RoleSpec,
+    SpecificationValidationError,
     TypographySpec,
     UIPreferencesSpec,
+    VALID_DENSITIES,
+    VALID_LAYOUT_STYLES,
+    VALID_THEME_MODES,
 )
 from app.services.ai_provider import BaseAIProvider, get_ai_provider, strip_code_fences
 
 logger = logging.getLogger("forma.prompt_analyzer")
 
-REQUIREMENT_ANALYZER_SYSTEM_PROMPT = """You are a Principal Software Architect and Product Designer inside FORMA.
-Analyze the user's natural-language application prompt and output a single valid JSON object conforming strictly to the ProjectSpecification schema.
+REQUIREMENT_ANALYZER_SYSTEM_PROMPT = """You are a Principal Software Architect inside FORMA.
+Return ONE compact valid JSON object conforming to ProjectSpecification schema with keys:
+project_name, brand_name, slug, tagline, description, project_objective, application_category,
+frontend_stack ("react-vite" or "html-js"),
+backend_stack ("node-express" or "fastapi" or "none"),
+database_type ("mongodb" or "postgresql" or "mysql" or "sqlite" or "none"),
+ui_preferences ({
+  layout_style: MUST BE EXACTLY ONE OF "sidebar_workspace" | "topbar_storefront" | "hybrid_portal" | "editorial_showcase",
+  theme_mode: MUST BE ONE OF "dark" | "light",
+  density: MUST BE ONE OF "compact" | "balanced" | "spacious"
+}),
+color_palette ({primary, secondary, accent, background, surface, card, text, border}),
+roles ([{name, description, permissions, default_route}]),
+pages ([{name, route, purpose, roles_allowed, entities_used, interactive_actions}]),
+entities ([{name, plural_name, fields:[{name, type, required}], sample_records:[{...}]}]),
+domain_workflows ([string]), integrations ([string]), auth_requirements ({enabled, roles}).
 
-Rules:
-1. Understand the user's EXACT domain, workflows, roles, pages, UI components, database schema, and API requirements from the prompt. Never force unrelated templates.
-2. Extract or synthesize a crisp, authentic brand/project name matching the prompt.
-3. Define distinct Roles (permissions, description, default_route) appropriate to the application.
-4. Define 4 to 8 concrete Pages with real routes, allowed roles, widgets, entities used, and interactive actions.
-5. Define 3 to 5 core Entities, each with 4 to 7 typed fields (type in: text, number, email, date, select, boolean, currency, status, url, textarea), realistic options for select/status fields, and 3 to 4 realistic domain-specific sample_records.
-6. Choose layout_style:
-   - "sidebar_workspace" for management systems, ERPs, CRMs, admin consoles, clinical/school/real-estate platforms
-   - "topbar_storefront" for marketplaces, food delivery storefronts, restaurants, consumer catalogs
-   - "hybrid_portal" for job portals, social media platforms, LMS, community portals
-   - "editorial_showcase" for portfolios, agencies, landing showcases
-7. Choose a cohesive, high-contrast ColorPaletteSpec (primary, secondary, accent, background, surface, card, text, muted, border) respecting dark/light or color instructions in the prompt.
-8. Include concrete database_requirements, api_requirements, auth_requirements, and domain_workflows.
-9. Return ONLY raw JSON with no markdown fences or explanation."""
+Strict layout_style rules:
+- Use "sidebar_workspace" for dashboards, SaaS apps, CRMs, ERPs, management systems, and admin workspaces.
+- Use "topbar_storefront" for ecommerce stores, shops, marketplaces, and food delivery storefronts.
+- Use "hybrid_portal" for multi-role customer portals, community platforms, and social networks.
+- Use "editorial_showcase" for portfolios, landing pages, blogs, and agency showcases.
+- NEVER output "modern", "minimal", "clean", "dashboard", or "ecommerce" as layout_style.
+
+Choose cohesive, domain-tailored colors (avoid repeating generic blue). Return ONLY raw JSON."""
 
 HTML_MODIFY_SYSTEM_PROMPT = """You are a Senior Frontend Engineer modifying an existing standalone HTML5 + Tailwind CSS + Vanilla JS application.
 Understand the existing HTML structure, preserve all working navigation, styles, and scripts, and apply ONLY the user's requested modification.
 Do NOT replace the page with placeholder content.
 Return ONLY the complete updated HTML document starting with <!DOCTYPE html>, with no markdown fences."""
+
+
+def _detect_requested_stack(prompt: str) -> Dict[str, Any]:
+    """Detects explicitly requested frontend, backend, database, and integrations from prompt."""
+    p = (prompt or "").lower()
+
+    frontend_stack = "react-vite"
+    if any(k in p for k in ["vanilla html", "static html", "only html", "html, css and js", "html css js", "pure html"]):
+        frontend_stack = "html-js"
+
+    has_node_express = any(k in p for k in ["node.js", "nodejs", "express.js", "expressjs", "express ", "mern"])
+    has_fastapi = any(k in p for k in ["fastapi", "python backend", "django", "flask"])
+    is_simple_frontend_site = (
+        any(k in p for k in ["portfolio", "landing page", "brochure", "personal website", "agency website", "showcase website", "frontend only", "frontend-only"])
+        and not any(k in p for k in ["backend", "api", "database", "mongodb", "postgres", "postgresql", "mysql", "sqlite", "express", "fastapi", "node.js", "crud", "management system", "erp", "crm", "saas", "e-commerce", "ecommerce", "inventory", "hospital", "school", "student", "authentication", "login"])
+    )
+
+    if has_node_express:
+        backend_stack = "node-express"
+        needs_backend = True
+    elif has_fastapi:
+        backend_stack = "fastapi"
+        needs_backend = True
+    elif is_simple_frontend_site:
+        backend_stack = "none"
+        needs_backend = False
+    else:
+        backend_stack = "fastapi"
+        needs_backend = True
+
+    if not needs_backend:
+        database_type = "none"
+    elif any(k in p for k in ["postgresql", "postgres"]):
+        database_type = "postgresql"
+    elif "mysql" in p:
+        database_type = "mysql"
+    elif "sqlite" in p:
+        database_type = "sqlite"
+    else:
+        database_type = "mongodb"
+
+    integrations: List[str] = []
+    for key, label in [
+        ("stripe", "Stripe Payments"),
+        ("razorpay", "Razorpay Payments"),
+        ("payment", "Payment Gateway"),
+        ("email", "Email Notifications"),
+        ("oauth", "OAuth2 SSO"),
+        ("analytics", "Analytics Telemetry"),
+        ("websocket", "WebSockets"),
+        ("csv", "CSV Export"),
+    ]:
+        if key in p and label not in integrations:
+            integrations.append(label)
+
+    frontend_label = "HTML5 + CSS3 + Vanilla JS" if frontend_stack == "html-js" else "React 19 + Vite + Tailwind CSS"
+    backend_label = (
+        "Node.js + Express.js"
+        if backend_stack == "node-express"
+        else ("FastAPI (Python 3.12)" if backend_stack == "fastapi" else "None (Client-side only)")
+    )
+
+    return {
+        "frontend_stack": frontend_stack,
+        "backend_stack": backend_stack,
+        "database_type": database_type,
+        "frontend_framework": frontend_label,
+        "backend_framework": backend_label,
+        "needs_backend_scaffolding": needs_backend,
+        "integrations": integrations,
+    }
 
 
 def _slugify(value: str) -> str:
@@ -124,19 +210,85 @@ def _extract_brand_name(prompt: str, fallback_title: str) -> str:
     return " ".join(proper[:3]) if proper else fallback_title
 
 
+CURATED_THEMES: Dict[str, Dict[str, str]] = {
+    "emerald_obsidian": {
+        "primary": "#10B981", "secondary": "#14B8A6", "accent": "#34D399",
+        "background": "#070E0C", "surface": "#0D1714", "card": "#13221D",
+        "text": "#F1F5F9", "muted": "#94A3B8", "border": "#1F352E",
+    },
+    "saffron_espresso": {
+        "primary": "#F59E0B", "secondary": "#EA580C", "accent": "#FBBF24",
+        "background": "#110D09", "surface": "#1A130D", "card": "#241B12",
+        "text": "#FEF3C7", "muted": "#D6BFA8", "border": "#3A2B1D",
+    },
+    "violet_nebula": {
+        "primary": "#8B5CF6", "secondary": "#EC4899", "accent": "#A78BFA",
+        "background": "#0B0914", "surface": "#120E1F", "card": "#1A142D",
+        "text": "#F5F3FF", "muted": "#A79EC2", "border": "#2E244D",
+    },
+    "teal_clinical": {
+        "primary": "#14B8A6", "secondary": "#06B6D4", "accent": "#38BDF8",
+        "background": "#071114", "surface": "#0C1A1E", "card": "#11252B",
+        "text": "#ECFEFF", "muted": "#8CB3BE", "border": "#1B3942",
+    },
+    "crimson_noir": {
+        "primary": "#F43F5E", "secondary": "#FB7185", "accent": "#F59E0B",
+        "background": "#11090C", "surface": "#190E12", "card": "#24141A",
+        "text": "#FFF1F2", "muted": "#C49AA3", "border": "#3B1E28",
+    },
+    "gold_graphite": {
+        "primary": "#EAB308", "secondary": "#F97316", "accent": "#FDE047",
+        "background": "#0B0B0E", "surface": "#131317", "card": "#1C1C22",
+        "text": "#FAFAFA", "muted": "#A1A1AA", "border": "#2B2B34",
+    },
+    "ivory_editorial": {
+        "primary": "#0F766E", "secondary": "#0284C7", "accent": "#E11D48",
+        "background": "#F8FAFC", "surface": "#FFFFFF", "card": "#FFFFFF",
+        "text": "#0F172A", "muted": "#475569", "border": "#E2E8F0",
+    },
+    "cobalt_midnight": {
+        "primary": "#3867FF", "secondary": "#06B6D4", "accent": "#F052C7",
+        "background": "#080B14", "surface": "#0C101D", "card": "#111A30",
+        "text": "#F5F5F7", "muted": "#8F9CAE", "border": "#252B3A",
+    },
+}
+
+
 def _extract_color_preferences(prompt: str) -> ColorPaletteSpec:
-    p = prompt.lower()
-    palette = {
-        "primary": "#3867FF",
-        "secondary": "#06B6D4",
-        "accent": "#F052C7",
-        "background": "#080B14",
-        "surface": "#0C101D",
-        "card": "#111A30",
-        "text": "#F5F5F7",
-        "muted": "#8F9CAE",
-        "border": "#252B3A",
-    }
+    p = (prompt or "").lower()
+    if "emerald" in p or "green" in p or "mint" in p or "forest" in p:
+        palette = dict(CURATED_THEMES["emerald_obsidian"])
+    elif "purple" in p or "violet" in p or "lavender" in p or "neon" in p:
+        palette = dict(CURATED_THEMES["violet_nebula"])
+    elif "amber" in p or "gold" in p or "orange" in p or "saffron" in p:
+        palette = dict(CURATED_THEMES["gold_graphite"])
+    elif "rose" in p or "red" in p or "crimson" in p or "ruby" in p:
+        palette = dict(CURATED_THEMES["crimson_noir"])
+    elif "cyan" in p or "teal" in p:
+        palette = dict(CURATED_THEMES["teal_clinical"])
+    elif "blue" in p or "cobalt" in p or "navy" in p or "sapphire" in p:
+        palette = dict(CURATED_THEMES["cobalt_midnight"])
+    elif "monochrome" in p or "black-and-white" in p or "minimal black" in p:
+        palette = {
+            "primary": "#FFFFFF", "secondary": "#94A3B8", "accent": "#E2E8F0",
+            "background": "#050505", "surface": "#0C0C0C", "card": "#141414",
+            "text": "#FFFFFF", "muted": "#A1A1AA", "border": "#27272A",
+        }
+    elif any(k in p for k in ("food", "restaurant", "bakery", "cafe", "namkeen", "snack", "ecommerce", "e-commerce", "shop", "store", "retail")):
+        palette = dict(CURATED_THEMES["saffron_espresso"])
+    elif any(k in p for k in ("hospital", "clinic", "health", "medical", "pharmacy", "dental", "fitness", "wellness")):
+        palette = dict(CURATED_THEMES["teal_clinical"])
+    elif any(k in p for k in ("career", "job", "design", "agency", "music", "video", "ai ", "creative", "gaming", "event")):
+        palette = dict(CURATED_THEMES["violet_nebula"])
+    elif any(k in p for k in ("architecture", "luxury", "real estate", "property", "portfolio", "hotel", "legal")):
+        palette = dict(CURATED_THEMES["gold_graphite"])
+    elif any(k in p for k in ("food delivery", "news", "blog", "magazine", "minimal")):
+        palette = dict(CURATED_THEMES["crimson_noir"])
+    else:
+        non_blue_pool = ["emerald_obsidian", "violet_nebula", "teal_clinical", "saffron_espresso", "gold_graphite", "crimson_noir"]
+        bucket = sum(p.encode("utf-8", errors="ignore")) % len(non_blue_pool)
+        palette = dict(CURATED_THEMES[non_blue_pool[bucket]])
+
     if any(w in p for w in ["light theme", "light mode", "clean white", "white background"]):
         palette.update({
             "background": "#F8FAFC",
@@ -146,23 +298,21 @@ def _extract_color_preferences(prompt: str) -> ColorPaletteSpec:
             "muted": "#475569",
             "border": "#E2E8F0",
         })
-    if "emerald" in p or "green" in p:
-        palette["primary"], palette["secondary"] = "#10B981", "#059669"
-    elif "purple" in p or "violet" in p:
-        palette["primary"], palette["secondary"] = "#8B5CF6", "#EC4899"
-    elif "amber" in p or "gold" in p or "orange" in p:
-        palette["primary"], palette["secondary"] = "#F59E0B", "#EA580C"
-    elif "rose" in p or "red" in p or "crimson" in p:
-        palette["primary"], palette["secondary"] = "#F43F5E", "#FB7185"
-    elif "cyan" in p or "teal" in p:
-        palette["primary"], palette["secondary"] = "#06B6D4", "#3B82F6"
-    elif "monochrome" in p or "black-and-white" in p:
-        palette.update({
-            "primary": "#FFFFFF", "secondary": "#94A3B8", "accent": "#E2E8F0",
-            "background": "#050505", "surface": "#0C0C0C", "card": "#141414",
-            "text": "#FFFFFF", "muted": "#A1A1AA", "border": "#27272A",
-        })
     return ColorPaletteSpec(**palette)
+
+
+def _derive_role_permissions(role_name: str, index: int = 0) -> List[str]:
+    """Derives explicit RBAC permissions from a role name and hierarchy rank."""
+    rn = (role_name or "").strip().lower()
+    if any(k in rn for k in ("admin", "super", "owner", "director", "principal")):
+        return ["create", "read", "update", "delete", "export", "manage_roles"]
+    if any(k in rn for k in ("manager", "staff", "teacher", "doctor", "nurse", "hr", "recruiter", "moderator", "editor", "operator")):
+        return ["create", "read", "update", "export"]
+    if any(k in rn for k in ("viewer", "guest", "auditor", "readonly", "read-only", "observer")):
+        return ["read"]
+    if index == 0:
+        return ["create", "read", "update", "delete", "export", "manage_roles"]
+    return ["read", "create"]
 
 
 def _extract_roles_from_prompt(prompt: str) -> List[RoleSpec]:
@@ -180,13 +330,13 @@ def _extract_roles_from_prompt(prompt: str) -> List[RoleSpec]:
                 RoleSpec(
                     name=r,
                     description=f"{r} workspace access and actions",
-                    permissions=["read", "create", "update"] if idx == 0 else ["read", "create"],
+                    permissions=_derive_role_permissions(r, idx),
                     default_route="/dashboard",
                 )
                 for idx, r in enumerate(cleaned[:5])
             ]
     return [
-        RoleSpec(name="Admin", description="Full workspace administration", permissions=["create", "read", "update", "delete"], default_route="/dashboard"),
+        RoleSpec(name="Admin", description="Full workspace administration", permissions=["create", "read", "update", "delete", "export", "manage_roles"], default_route="/dashboard"),
         RoleSpec(name="User", description="Standard interactive access", permissions=["read", "create"], default_route="/dashboard"),
     ]
 
@@ -332,25 +482,43 @@ def _build_generic_fallback_specification(prompt: str) -> Dict[str, Any]:
                 )
             )
 
-    layout_style = "topbar_storefront" if any(k in p for k in ["store", "shop", "marketplace", "delivery", "food"]) else "hybrid_portal" if any(k in p for k in ["portal", "social", "community"]) else "sidebar_workspace"
+    stack_info = _detect_requested_stack(prompt)
+    include_backend = stack_info["needs_backend_scaffolding"]
+    layout_style = (
+        "editorial_showcase"
+        if not include_backend
+        else (
+            "topbar_storefront"
+            if any(k in p for k in ["store", "shop", "marketplace", "delivery", "food"])
+            else "hybrid_portal"
+            if any(k in p for k in ["portal", "social", "community"])
+            else "sidebar_workspace"
+        )
+    )
 
     nav_items = [NavigationItemSpec(label=pg.name, route=pg.route, icon=pg.icon) for pg in pages]
     modules = [
         ModuleSpec(name=pg.name, description=pg.purpose, page_route=pg.route, capabilities=pg.interactive_actions or ["Create", "Read", "Update", "Delete"])
         for pg in pages
     ]
-    db_collections = [
-        DatabaseCollectionSpec(name=_slugify(e.plural_name).replace("-", "_"), fields=[f.name for f in e.fields])
-        for e in entities
-    ]
+    db_collections = (
+        [
+            DatabaseCollectionSpec(name=_slugify(e.plural_name).replace("-", "_"), fields=[f.name for f in e.fields])
+            for e in entities
+        ]
+        if include_backend
+        else []
+    )
     api_endpoints: List[APIEndpointSpec] = []
-    for e in entities:
-        ep = _slugify(e.plural_name)
-        api_endpoints.extend([
-            APIEndpointSpec(method="GET", path=f"/api/{ep}", description=f"List {e.plural_name.lower()}", auth_required=True, roles=[r.name for r in roles]),
-            APIEndpointSpec(method="POST", path=f"/api/{ep}", description=f"Create {e.name.lower()}", auth_required=True, roles=[roles[0].name]),
-            APIEndpointSpec(method="DELETE", path=f"/api/{ep}/{{id}}", description=f"Delete {e.name.lower()}", auth_required=True, roles=[roles[0].name]),
-        ])
+    if include_backend:
+        for e in entities:
+            ep = _slugify(e.plural_name)
+            api_endpoints.extend([
+                APIEndpointSpec(method="GET", path=f"/api/{ep}", description=f"List {e.plural_name.lower()}", auth_required=True, roles=[r.name for r in roles]),
+                APIEndpointSpec(method="POST", path=f"/api/{ep}", description=f"Create {e.plural_name.lower()}", auth_required=True, roles=[roles[0].name]),
+                APIEndpointSpec(method="PUT", path=f"/api/{ep}/{{id}}", description=f"Update {e.plural_name.lower()}", auth_required=True, roles=[roles[0].name]),
+                APIEndpointSpec(method="DELETE", path=f"/api/{ep}/{{id}}", description=f"Delete {e.plural_name.lower()}", auth_required=True, roles=[roles[0].name]),
+            ])
 
     return ProjectSpecification(
         project_name=brand,
@@ -358,6 +526,7 @@ def _build_generic_fallback_specification(prompt: str) -> Dict[str, Any]:
         slug=_slugify(brand),
         tagline=f"{app_category} workspace",
         description=prompt.strip(),
+        project_objective=prompt.strip()[:240],
         application_category=app_category,
         target_users=[r.name for r in roles],
         roles=roles,
@@ -371,22 +540,531 @@ def _build_generic_fallback_specification(prompt: str) -> Dict[str, Any]:
         color_palette=palette,
         typography=TypographySpec(),
         navigation_structure=NavigationStructureSpec(
-            type="topbar" if layout_style == "topbar_storefront" else "sidebar",
+            type="topbar" if layout_style in {"topbar_storefront", "editorial_showcase"} else "sidebar",
             items=nav_items,
         ),
+        frontend_stack=stack_info["frontend_stack"],
+        backend_stack=stack_info["backend_stack"],
+        database_type=stack_info["database_type"],
+        frontend_framework=stack_info["frontend_framework"],
+        backend_framework=stack_info["backend_framework"],
+        integrations=stack_info["integrations"],
+        business_logic_rules=[f"Validate and manage {e.plural_name} records" for e in entities],
+        functional_requirements=[pg.purpose for pg in pages if pg.purpose],
         database_requirements=db_collections,
         api_requirements=api_endpoints,
-        auth_requirements=AuthRequirementsSpec(enabled=True, roles=[r.name for r in roles], flows=["login", "register", "role_switch"]),
+        auth_requirements=AuthRequirementsSpec(
+            enabled=include_backend,
+            roles=[r.name for r in roles],
+            flows=["login", "register", "role_switch"] if include_backend else [],
+        ),
         responsive_design=ResponsiveDesignSpec(),
         domain_workflows=[f"Manage {e.plural_name}" for e in entities],
-        needs_backend_scaffolding=True,
+        needs_backend_scaffolding=include_backend,
         analysis_source="generic_nlp_fallback",
         missing_llm_warning=(
-            "Running generic prompt-parsing fallback because no external LLM API key is configured. "
-            "Domain-specific business logic, custom workflows, and tailored layouts require configuring "
-            "GROQ_API_KEY, HUGGINGFACE_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, or LLM_BASE_URL in backend/.env."
+            "Running generic prompt-parsing fallback because no live AI provider was available. "
+            "Configure local Ollama (`AI_PROVIDER=local_llm`) or an API key in backend/.env."
         ),
     ).model_dump()
+
+
+def _reconcile_requested_stack(spec_dict: Dict[str, Any], prompt: str) -> Dict[str, Any]:
+    """Ensures explicit user stack requests (e.g. Node.js/Express/MongoDB or frontend-only) are respected."""
+    detected = _detect_requested_stack(prompt)
+    p = (prompt or "").lower()
+
+    if any(k in p for k in ["node.js", "nodejs", "express.js", "expressjs", "express ", "mern"]):
+        spec_dict["backend_stack"] = "node-express"
+        spec_dict["backend_framework"] = "Node.js + Express.js"
+        spec_dict["needs_backend_scaffolding"] = True
+    elif any(k in p for k in ["fastapi", "python backend"]):
+        spec_dict["backend_stack"] = "fastapi"
+        spec_dict["backend_framework"] = "FastAPI (Python 3.12)"
+        spec_dict["needs_backend_scaffolding"] = True
+    elif not detected["needs_backend_scaffolding"] and spec_dict.get("backend_stack") == "none":
+        spec_dict["needs_backend_scaffolding"] = False
+        spec_dict["backend_framework"] = "None (Client-side only)"
+    elif not detected["needs_backend_scaffolding"] and not spec_dict.get("api_requirements"):
+        spec_dict["backend_stack"] = "none"
+        spec_dict["backend_framework"] = "None (Client-side only)"
+        spec_dict["database_type"] = "none"
+        spec_dict["needs_backend_scaffolding"] = False
+
+    if any(k in p for k in ["postgresql", "postgres"]):
+        spec_dict["database_type"] = "postgresql"
+    elif "mysql" in p:
+        spec_dict["database_type"] = "mysql"
+    elif "sqlite" in p:
+        spec_dict["database_type"] = "sqlite"
+    elif any(k in p for k in ["mongodb", "mongo", "mongoose"]):
+        spec_dict["database_type"] = "mongodb"
+
+    if detected["frontend_stack"] == "html-js":
+        spec_dict["frontend_stack"] = "html-js"
+        spec_dict["frontend_framework"] = "HTML5 + CSS3 + Vanilla JS"
+    if detected["integrations"] and not spec_dict.get("integrations"):
+        spec_dict["integrations"] = detected["integrations"]
+    if not spec_dict.get("project_objective"):
+        spec_dict["project_objective"] = prompt.strip()[:240]
+    return spec_dict
+
+
+def _normalize_llm_spec_payload(raw: Dict[str, Any], prompt: str) -> Dict[str, Any]:
+    """Coerces compact/flexible local-LLM JSON output into strict ProjectSpecification structure."""
+    data = dict(raw or {})
+    if "data" in data and isinstance(data["data"], dict):
+        data = data["data"]
+
+    brand = str(data.get("brand_name") or data.get("project_name") or _extract_brand_name(prompt, "FORMA App")).strip()
+    data["project_name"] = str(data.get("project_name") or brand)
+    data["brand_name"] = brand
+    data["slug"] = str(data.get("slug") or _slugify(brand))
+    data["tagline"] = str(data.get("tagline") or f"{brand} workspace")
+    data["description"] = str(data.get("description") or prompt.strip())
+    data["project_objective"] = str(data.get("project_objective") or data["description"][:240])
+    data["application_category"] = str(data.get("application_category") or "Web Application")
+
+    # Ensure rich domain-tailored palette instead of repeating default blue #3867FF
+    derived_palette = _extract_color_preferences(prompt).model_dump()
+    raw_pal = data.get("color_palette")
+    p_low = (prompt or "").lower()
+    explicit_blue = any(tok in p_low for tok in ("blue", "cobalt", "navy", "sapphire"))
+    if not isinstance(raw_pal, dict) or not raw_pal.get("primary") or (
+        str(raw_pal.get("primary", "")).upper() == "#3867FF" and not explicit_blue
+    ):
+        data["color_palette"] = derived_palette
+    else:
+        data["color_palette"] = {**derived_palette, **raw_pal}
+
+LAYOUT_STYLE_ALIASES: Dict[str, str] = {
+    "sidebar_workspace": "sidebar_workspace",
+    "topbar_storefront": "topbar_storefront",
+    "hybrid_portal": "hybrid_portal",
+    "editorial_showcase": "editorial_showcase",
+    # Functional workspace / dashboard equivalents
+    "dashboard": "sidebar_workspace",
+    "admin": "sidebar_workspace",
+    "admin_panel": "sidebar_workspace",
+    "admin_dashboard": "sidebar_workspace",
+    "workspace": "sidebar_workspace",
+    "sidebar": "sidebar_workspace",
+    "saas": "sidebar_workspace",
+    "crm": "sidebar_workspace",
+    "erp": "sidebar_workspace",
+    "hrm": "sidebar_workspace",
+    "hms": "sidebar_workspace",
+    "management": "sidebar_workspace",
+    "management_system": "sidebar_workspace",
+    "analytics": "sidebar_workspace",
+    "console": "sidebar_workspace",
+    "internal_tool": "sidebar_workspace",
+    "b2b": "sidebar_workspace",
+    # Storefront / e-commerce equivalents
+    "ecommerce": "topbar_storefront",
+    "e_commerce": "topbar_storefront",
+    "storefront": "topbar_storefront",
+    "store": "topbar_storefront",
+    "shop": "topbar_storefront",
+    "retail": "topbar_storefront",
+    "marketplace": "topbar_storefront",
+    "catalog": "topbar_storefront",
+    "food_delivery": "topbar_storefront",
+    "delivery": "topbar_storefront",
+    "topbar": "topbar_storefront",
+    "navbar": "topbar_storefront",
+    "header_nav": "topbar_storefront",
+    # Portal / community equivalents
+    "portal": "hybrid_portal",
+    "hybrid": "hybrid_portal",
+    "community": "hybrid_portal",
+    "social": "hybrid_portal",
+    "social_network": "hybrid_portal",
+    "forum": "hybrid_portal",
+    "client_portal": "hybrid_portal",
+    "member_portal": "hybrid_portal",
+    "real_estate": "hybrid_portal",
+    # Editorial / portfolio / landing equivalents
+    "editorial": "editorial_showcase",
+    "showcase": "editorial_showcase",
+    "portfolio": "editorial_showcase",
+    "landing": "editorial_showcase",
+    "landing_page": "editorial_showcase",
+    "brochure": "editorial_showcase",
+    "agency": "editorial_showcase",
+    "blog": "editorial_showcase",
+    "magazine": "editorial_showcase",
+    "one_page": "editorial_showcase",
+}
+
+DESCRIPTIVE_STYLE_WORDS = {
+    "modern",
+    "minimal",
+    "minimalist",
+    "clean",
+    "sleek",
+    "contemporary",
+    "professional",
+    "enterprise",
+    "responsive",
+    "fluid",
+    "glass",
+    "glassmorphic",
+    "flat",
+    "futuristic",
+    "classic",
+    "default",
+    "standard",
+    "custom",
+    "simple",
+}
+
+
+def infer_layout_style_from_context(prompt: str = "", application_category: str = "") -> str:
+    ctx = f"{application_category} {prompt}".lower()
+    if any(k in ctx for k in ("portfolio", "landing page", "brochure", "personal website", "agency website", "editorial", "blog", "showcase")) and not any(
+        k in ctx for k in ("dashboard", "management", "admin", "crm", "erp", "inventory", "saas", "crud")
+    ):
+        return "editorial_showcase"
+    if any(k in ctx for k in ("ecommerce", "e-commerce", "storefront", "shop", "marketplace", "food delivery", "retail", "checkout")) and not any(
+        k in ctx for k in ("admin", "inventory", "management system", "erp", "crm")
+    ):
+        return "topbar_storefront"
+    if any(k in ctx for k in ("portal", "social", "community", "forum", "real estate")) and not any(
+        k in ctx for k in ("admin dashboard", "erp", "inventory")
+    ):
+        return "hybrid_portal"
+    return "sidebar_workspace"
+
+
+def normalize_layout_style(
+    raw_value: Any,
+    *,
+    prompt: str = "",
+    application_category: str = "",
+    default_layout: Optional[str] = None,
+    raise_on_unknown: bool = False,
+) -> str:
+    """
+    Normalizes LLM-generated layout strings into one of VALID_LAYOUT_STYLES.
+    Maps valid enums, functional layout words (dashboard/ecommerce/portal/portfolio),
+    and descriptive aesthetics (modern/minimal/clean/sleek) contextually.
+    """
+    fallback = default_layout if default_layout in VALID_LAYOUT_STYLES else infer_layout_style_from_context(prompt, application_category)
+    if raw_value is None:
+        return fallback
+    if not isinstance(raw_value, str):
+        if raise_on_unknown:
+            raise ValueError(f"ui_preferences.layout_style must be a string, got {type(raw_value).__name__}. Allowed: {', '.join(VALID_LAYOUT_STYLES)}")
+        return fallback
+
+    cleaned = raw_value.strip()
+    if not cleaned:
+        return fallback
+
+    token = re.sub(r"[^a-z0-9]+", "_", cleaned.lower()).strip("_")
+    if token in LAYOUT_STYLE_ALIASES:
+        return LAYOUT_STYLE_ALIASES[token]
+    if token in DESCRIPTIVE_STYLE_WORDS:
+        return fallback
+
+    # Substring checks for compound phrases like "modern ecommerce storefront" or "minimalist admin dashboard"
+    words = [w for w in token.split("_") if w]
+    for alias, mapped in LAYOUT_STYLE_ALIASES.items():
+        if alias in words or f"_{alias}_" in f"_{token}_":
+            return mapped
+    if any(adj in words for adj in DESCRIPTIVE_STYLE_WORDS):
+        return fallback
+
+    if raise_on_unknown:
+        raise ValueError(
+            f"Unsupported ui_preferences.layout_style '{raw_value}'. Must be one of: {', '.join(VALID_LAYOUT_STYLES)}"
+        )
+    return fallback
+
+
+def normalize_theme_mode(raw_value: Any, bg_hex: str = "#080B14") -> str:
+    inferred = "light" if str(bg_hex).upper() in {"#F8FAFC", "#FFFFFF", "#FAF5FF", "#FFFBEB"} else "dark"
+    if not raw_value or not isinstance(raw_value, str):
+        return inferred
+    tok = raw_value.strip().lower()
+    if tok in VALID_THEME_MODES:
+        return tok
+    if "light" in tok or "day" in tok:
+        return "light"
+    if "dark" in tok or "night" in tok:
+        return "dark"
+    return inferred
+
+
+def normalize_density(raw_value: Any) -> str:
+    if not raw_value or not isinstance(raw_value, str):
+        return "balanced"
+    tok = raw_value.strip().lower()
+    if tok in VALID_DENSITIES:
+        return tok
+    if any(k in tok for k in ("compact", "dense", "tight")):
+        return "compact"
+    if any(k in tok for k in ("spacious", "airy", "relaxed", "comfortable")):
+        return "spacious"
+    return "balanced"
+
+
+def _format_validation_errors(exc: Exception) -> List[Dict[str, Any]]:
+    if isinstance(exc, ValidationError):
+        formatted = []
+        for err in exc.errors():
+            loc = ".".join(str(x) for x in err.get("loc", [])) or "root"
+            formatted.append({
+                "field": loc,
+                "message": err.get("msg", "Invalid value"),
+                "type": err.get("type", "validation_error"),
+                "input": str(err.get("input", ""))[:120],
+            })
+        return formatted
+    return [{"field": "specification", "message": str(exc), "type": type(exc).__name__, "input": ""}]
+
+
+def _normalize_llm_spec_payload(
+    raw: Dict[str, Any],
+    prompt: str,
+    *,
+    strict_layout: bool = False,
+) -> Dict[str, Any]:
+    """Coerces compact/flexible local-LLM JSON output into strict ProjectSpecification structure."""
+    data = dict(raw or {})
+    if "data" in data and isinstance(data["data"], dict):
+        data = data["data"]
+
+    brand = str(data.get("brand_name") or data.get("project_name") or _extract_brand_name(prompt, "FORMA App")).strip()
+    data["project_name"] = str(data.get("project_name") or brand)
+    data["brand_name"] = brand
+    data["slug"] = str(data.get("slug") or _slugify(brand))
+    data["tagline"] = str(data.get("tagline") or f"{brand} workspace")
+    data["description"] = str(data.get("description") or prompt.strip())
+    data["project_objective"] = str(data.get("project_objective") or data["description"][:240])
+    data["application_category"] = str(data.get("application_category") or "Web Application")
+
+    # Ensure rich domain-tailored palette instead of repeating default blue #3867FF
+    derived_palette = _extract_color_preferences(prompt).model_dump()
+    raw_pal = data.get("color_palette")
+    p_low = (prompt or "").lower()
+    explicit_blue = any(tok in p_low for tok in ("blue", "cobalt", "navy", "sapphire"))
+    if not isinstance(raw_pal, dict) or not raw_pal.get("primary") or (
+        str(raw_pal.get("primary", "")).upper() == "#3867FF" and not explicit_blue
+    ):
+        data["color_palette"] = derived_palette
+    else:
+        data["color_palette"] = {**derived_palette, **raw_pal}
+
+    ui_pref = data.get("ui_preferences") if isinstance(data.get("ui_preferences"), dict) else {}
+    bg_hex = str((data["color_palette"] or {}).get("background", "#080B14")).upper()
+    norm_layout = normalize_layout_style(
+        ui_pref.get("layout_style"),
+        prompt=prompt,
+        application_category=data["application_category"],
+        raise_on_unknown=strict_layout,
+    )
+    norm_theme = normalize_theme_mode(ui_pref.get("theme_mode"), bg_hex=bg_hex)
+    norm_density = normalize_density(ui_pref.get("density"))
+    data["ui_preferences"] = {
+        "layout_style": norm_layout,
+        "theme_mode": norm_theme,
+        "density": norm_density,
+        "visual_style": str(ui_pref.get("visual_style") or "Modern domain-tailored interface with crisp contrast"),
+    }
+
+    if not isinstance(data.get("navigation_structure"), dict):
+        data["navigation_structure"] = {}
+    nav_type = data["navigation_structure"].get("type")
+    if nav_type not in {"sidebar", "topbar", "both"}:
+        data["navigation_structure"]["type"] = (
+            "topbar" if norm_layout in {"topbar_storefront", "editorial_showcase"} else "sidebar"
+        )
+
+    # Normalize stack enums from human labels if needed
+    fe_raw = str(data.get("frontend_stack") or data.get("frontend_framework") or "").lower()
+    data["frontend_stack"] = "html-js" if ("html" in fe_raw and "react" not in fe_raw) else "react-vite"
+
+    be_raw = str(data.get("backend_stack") or data.get("backend_framework") or "").lower()
+    if any(k in be_raw for k in ("node", "express", "mern")):
+        data["backend_stack"] = "node-express"
+    elif any(k in be_raw for k in ("fast", "python", "django", "flask")):
+        data["backend_stack"] = "fastapi"
+    elif any(k in be_raw for k in ("none", "client", "static")):
+        data["backend_stack"] = "none"
+    else:
+        data["backend_stack"] = data.get("backend_stack") if data.get("backend_stack") in {"node-express", "fastapi", "none"} else "fastapi"
+
+    db_raw = str(data.get("database_type") or "").lower()
+    if "mongo" in db_raw:
+        data["database_type"] = "mongodb"
+    elif "postgre" in db_raw:
+        data["database_type"] = "postgresql"
+    elif "mysql" in db_raw:
+        data["database_type"] = "mysql"
+    elif "sqlite" in db_raw:
+        data["database_type"] = "sqlite"
+    elif "none" in db_raw or data["backend_stack"] == "none":
+        data["database_type"] = "none"
+    else:
+        data["database_type"] = "mongodb"
+
+    # Normalize roles (list[str] -> list[dict]) with real default permissions
+    norm_roles = []
+    for idx, r in enumerate(data.get("roles") or ["Admin", "User"]):
+        if isinstance(r, str):
+            norm_roles.append({
+                "name": r,
+                "description": f"{r} workspace access",
+                "permissions": _derive_role_permissions(r, idx),
+                "default_route": "/dashboard",
+            })
+        elif isinstance(r, dict) and r.get("name"):
+            role_item = dict(r)
+            if not role_item.get("permissions"):
+                role_item["permissions"] = _derive_role_permissions(role_item["name"], idx)
+            norm_roles.append(role_item)
+    data["roles"] = norm_roles or [
+        {"name": "Admin", "description": "Full access", "permissions": ["create", "read", "update", "delete", "export", "manage_roles"], "default_route": "/dashboard"}
+    ]
+
+    role_names = [r["name"] for r in data["roles"]]
+    elevated_roles = [
+        r["name"]
+        for r in data["roles"]
+        if any(tok in r["name"].lower() for tok in ("admin", "super", "owner", "manager", "staff", "director", "teacher", "doctor", "hr", "recruiter"))
+    ] or role_names[:1]
+
+    # Normalize pages (list[str] -> list[dict]), enforce page-level roles_allowed, and deduplicate colliding routes/components
+    norm_pages = []
+    seen_page_keys: Dict[str, int] = {}
+    seen_routes: set = set()
+    for p_item in data.get("pages") or ["Dashboard"]:
+        if isinstance(p_item, str):
+            pg_obj = {"name": p_item.strip(), "route": "/" + _slugify(p_item), "purpose": f"{p_item} view"}
+        elif isinstance(p_item, dict) and p_item.get("name"):
+            pg_obj = dict(p_item)
+            pg_obj["name"] = str(pg_obj["name"]).strip()
+            if not pg_obj.get("route"):
+                pg_obj["route"] = "/" + _slugify(pg_obj["name"])
+        else:
+            continue
+
+        roles_allowed = pg_obj.get("roles_allowed") or []
+        pname_low = pg_obj["name"].lower()
+        if len(role_names) > 1 and (not roles_allowed or roles_allowed == ["All"]):
+            if any(k in pname_low for k in ("admin", "user management", "users", "roles", "settings", "audit", "payroll", "billing", "staff")):
+                pg_obj["roles_allowed"] = elevated_roles
+            else:
+                pg_obj["roles_allowed"] = ["All"]
+
+        comp_key = re.sub(r"[^a-zA-Z0-9]+", "", pg_obj["name"]).lower()
+        route_key = str(pg_obj["route"]).strip().lower()
+        if comp_key in seen_page_keys:
+            existing_pg = norm_pages[seen_page_keys[comp_key]]
+            for field_name in ("roles_allowed", "entities_used", "interactive_actions"):
+                merged = list(dict.fromkeys((existing_pg.get(field_name) or []) + (pg_obj.get(field_name) or [])))
+                if merged:
+                    existing_pg[field_name] = merged
+            continue
+        if route_key in seen_routes:
+            pg_obj["route"] = "/" + _slugify(pg_obj["name"])
+            if pg_obj["route"].lower() in seen_routes:
+                pg_obj["route"] = f"{pg_obj['route']}-{len(norm_pages) + 1}"
+
+        seen_page_keys[comp_key] = len(norm_pages)
+        seen_routes.add(str(pg_obj["route"]).strip().lower())
+        norm_pages.append(pg_obj)
+    data["pages"] = norm_pages
+
+    # Normalize entities & field types
+    valid_field_types = {"text", "number", "email", "date", "select", "boolean", "currency", "status", "url", "textarea"}
+    type_aliases = {"string": "text", "str": "text", "int": "number", "integer": "number", "float": "number", "bool": "boolean", "enum": "select", "datetime": "date", "price": "currency", "money": "currency"}
+    norm_entities = []
+    for ent in data.get("entities") or []:
+        if isinstance(ent, str):
+            ent = {"name": ent, "plural_name": _pluralize(ent), "fields": []}
+        elif isinstance(ent, dict) and ent.get("name"):
+            ent = dict(ent)
+            ent["plural_name"] = ent.get("plural_name") or _pluralize(ent["name"])
+            fixed_fields = []
+            for f in ent.get("fields") or []:
+                if isinstance(f, str):
+                    fixed_fields.append({"name": f, "type": "text", "required": True})
+                elif isinstance(f, dict) and f.get("name"):
+                    ft = str(f.get("type", "text")).lower()
+                    ft = type_aliases.get(ft, ft)
+                    if ft not in valid_field_types:
+                        ft = "text"
+                    fixed_fields.append({**f, "type": ft})
+            ent["fields"] = fixed_fields
+        else:
+            continue
+        norm_entities.append(ent)
+    data["entities"] = norm_entities
+
+    # Repair list/dict structural variants before strict Pydantic validation
+    raw_integrations = data.get("integrations")
+    if isinstance(raw_integrations, list):
+        data["integrations"] = [
+            str(item.get("name") or item.get("label") or item) if isinstance(item, dict) else str(item)
+            for item in raw_integrations
+            if item
+        ]
+    elif isinstance(raw_integrations, str):
+        data["integrations"] = [s.strip() for s in raw_integrations.split(",") if s.strip()]
+
+    raw_workflows = data.get("domain_workflows")
+    if isinstance(raw_workflows, list):
+        data["domain_workflows"] = [
+            str(item.get("name") or item.get("title") or item) if isinstance(item, dict) else str(item)
+            for item in raw_workflows
+            if item
+        ]
+
+    auth_raw = data.get("auth_requirements")
+    if isinstance(auth_raw, bool):
+        data["auth_requirements"] = {"enabled": auth_raw, "roles": role_names}
+    elif isinstance(auth_raw, dict):
+        auth_roles = auth_raw.get("roles") or role_names
+        if auth_roles and isinstance(auth_roles[0], dict):
+            auth_roles = [r.get("name", "User") for r in auth_roles]
+        data["auth_requirements"] = {**auth_raw, "roles": [str(r) for r in auth_roles]}
+
+    # Normalize database_requirements & api_requirements from compact forms if missing/stringified
+    if isinstance(data.get("database_requirements"), list):
+        repaired_dbs = []
+        for d in data["database_requirements"]:
+            if isinstance(d, str):
+                repaired_dbs.append({"name": _slugify(d).replace("-", "_"), "fields": []})
+            elif isinstance(d, dict) and d.get("name"):
+                repaired_dbs.append(d)
+        data["database_requirements"] = repaired_dbs
+    elif not data.get("database_requirements") and norm_entities and data["backend_stack"] != "none":
+        data["database_requirements"] = [
+            {"name": _slugify(e["plural_name"]).replace("-", "_"), "fields": [f["name"] for f in e.get("fields", [])]}
+            for e in norm_entities
+        ]
+
+    valid_methods = {"GET", "POST", "PUT", "PATCH", "DELETE"}
+    if isinstance(data.get("api_requirements"), list):
+        repaired_apis = []
+        for a in data["api_requirements"]:
+            if isinstance(a, dict) and a.get("path"):
+                m = str(a.get("method", "GET")).upper()
+                repaired_apis.append({**a, "method": m if m in valid_methods else "GET"})
+        data["api_requirements"] = repaired_apis
+    elif not data.get("api_requirements") and norm_entities and data["backend_stack"] != "none":
+        apis = []
+        for e in norm_entities:
+            ep = _slugify(e["plural_name"])
+            apis.extend([
+                {"method": "GET", "path": f"/api/{ep}", "description": f"List {e['plural_name']}"},
+                {"method": "POST", "path": f"/api/{ep}", "description": f"Create {e['name']}"},
+            ])
+        data["api_requirements"] = apis
+    return data
 
 
 async def analyze_prompt_requirements_async(
@@ -396,40 +1074,93 @@ async def analyze_prompt_requirements_async(
 ) -> Dict[str, Any]:
     """
     Primary Asynchronous LLM-Powered Structured Requirement Analyzer.
-    Validates LLM output against ProjectSpecification Pydantic schema.
-    Falls back to generic prompt parsing ONLY when no LLM is configured or on LLM failure.
+    Normalizes descriptive layout aliases, validates LLM output against ProjectSpecification,
+    retries with structured ValidationError feedback on schema failures, and NEVER silently
+    replaces a failed live-LLM specification with a generic fallback.
+    Falls back to `_build_generic_fallback_specification` ONLY when no AI provider is configured
+    (`provider.is_llm == False`).
     """
     active_provider = provider or get_ai_provider()
-    warning: Optional[str] = None
 
     if active_provider.is_llm:
-        try:
-            user_msg = (
-                f"User Application Prompt:\n{prompt}\n\n"
-                "Analyze every requirement and return a complete ProjectSpecification JSON object."
-            )
-            spec_dict = await active_provider.generate_json(
-                prompt=user_msg,
-                system_prompt=REQUIREMENT_ANALYZER_SYSTEM_PROMPT,
-                schema_model=ProjectSpecification,
-                temperature=0.25,
-            )
-            spec_dict["analysis_source"] = f"llm:{active_provider.provider_name}"
-            spec_dict["missing_llm_warning"] = None
-            if not spec_dict.get("slug"):
-                spec_dict["slug"] = _slugify(spec_dict.get("brand_name") or spec_dict.get("project_name", "forma-app"))
-            if style_preferences and style_preferences.get("colors"):
-                spec_dict["color_palette"].update(style_preferences["colors"])
-            return spec_dict
-        except Exception as exc:
-            logger.warning("LLM requirement analysis failed; falling back to generic parser: %s", exc)
-            warning = f"LLM provider '{active_provider.provider_name}' failed ({exc}); used generic fallback specification."
-    else:
-        warning = (
-            "No external LLM API key configured (GROQ_API_KEY, HUGGINGFACE_API_KEY, "
-            "GEMINI_API_KEY, OPENAI_API_KEY, or LLM_BASE_URL). Used generic prompt-parsing fallback."
+        max_attempts = max(2, int(getattr(settings, "AI_MAX_RETRIES", 1)) + 1)
+        base_prompt = (
+            f"User Application Prompt:\n{prompt}\n\n"
+            "Analyze every requirement and return ONE valid compact ProjectSpecification JSON object.\n"
+            f"IMPORTANT: ui_preferences.layout_style MUST be one of: {', '.join(VALID_LAYOUT_STYLES)}."
+        )
+        current_prompt = base_prompt
+        last_error: Optional[Exception] = None
+        last_structured_errors: List[Dict[str, Any]] = []
+
+        for attempt in range(max_attempts):
+            try:
+                raw_spec = await active_provider.generate_json(
+                    prompt=current_prompt,
+                    system_prompt=REQUIREMENT_ANALYZER_SYSTEM_PROMPT,
+                    schema_model=None,
+                    temperature=0.2,
+                    max_retries=0,
+                )
+                normalized = _normalize_llm_spec_payload(raw_spec, prompt, strict_layout=True)
+                spec_dict = ProjectSpecification.model_validate(normalized).model_dump()
+                spec_dict = _reconcile_requested_stack(spec_dict, prompt)
+                spec_dict["analysis_source"] = f"llm:{active_provider.provider_name}"
+                spec_dict["missing_llm_warning"] = None
+                if not spec_dict.get("slug"):
+                    spec_dict["slug"] = _slugify(spec_dict.get("brand_name") or spec_dict.get("project_name", "forma-app"))
+                if style_preferences and style_preferences.get("colors"):
+                    spec_dict["color_palette"].update(style_preferences["colors"])
+                return spec_dict
+            except (ValidationError, ValueError, json.JSONDecodeError, Exception) as exc:
+                last_error = exc
+                last_structured_errors = _format_validation_errors(exc)
+                logger.warning(
+                    "LLM specification attempt %d/%d failed on %s: %s",
+                    attempt + 1,
+                    max_attempts,
+                    active_provider.provider_name,
+                    exc,
+                )
+                msg_upper = str(exc).upper()
+                fatal_provider_tokens = (
+                    "RESOURCE_EXHAUSTED",
+                    "401",
+                    "403",
+                    "API_KEY_INVALID",
+                    "OLLAMA_TIMEOUT",
+                    "TIMED OUT",
+                    "OLLAMA_DISCONNECTED",
+                    "OLLAMA_UNREACHABLE",
+                    "LOST CONNECTION",
+                    "MODEL_LOAD_FAILED",
+                    "MODEL_NOT_FOUND",
+                    "CONTEXT_LENGTH_EXCEEDED",
+                )
+                if any(tok in msg_upper for tok in fatal_provider_tokens):
+                    break
+                if attempt + 1 < max_attempts:
+                    err_json = json.dumps(last_structured_errors, indent=2)
+                    current_prompt = (
+                        f"{base_prompt}\n\n"
+                        f"PREVIOUS OUTPUT FAILED VALIDATION ON ATTEMPT {attempt + 1}:\n{err_json}\n"
+                        "Fix every listed field error. Remember:\n"
+                        f"- ui_preferences.layout_style MUST be one of: {', '.join(VALID_LAYOUT_STYLES)}\n"
+                        "- ui_preferences.theme_mode MUST be 'dark' or 'light'\n"
+                        "Return ONLY valid raw JSON with no markdown fences."
+                    )
+                    await asyncio.sleep(0.25 * (attempt + 1))
+
+        raise SpecificationValidationError(
+            f"LLM provider '{active_provider.provider_name}' failed to produce a valid ProjectSpecification after {attempt + 1} attempt(s): {last_error}",
+            provider=active_provider.provider_name,
+            attempts=attempt + 1,
+            validation_errors=last_structured_errors,
         )
 
+    warning = getattr(active_provider, "reason", None) or (
+        "No AI provider configured (local Ollama or cloud key). Used offline generic prompt-parsing fallback."
+    )
     spec_dict = _build_generic_fallback_specification(prompt)
     spec_dict["missing_llm_warning"] = warning
     if style_preferences and style_preferences.get("colors"):

@@ -7,16 +7,15 @@ from typing import Any, AsyncIterator, Dict, Optional
 from fastapi import HTTPException, status
 
 from app.db.mongodb import db_manager
+from app.services.agent_orchestrator import AgentOrchestrator
 from app.services.ai_provider import get_ai_provider
-from app.services.architecture_planner import plan_architecture_async
-from app.services.code_generator import generate_project_staged_async
 from app.services.modification_engine import modify_project_files_async
 from app.services.project_service import project_service
 from app.services.prompt_analyzer import (
-    analyze_prompt_requirements_async,
     generate_website_html,
     modify_website_html_async,
 )
+from app.services.workspace_manager import workspace_manager
 
 logger = logging.getLogger("forma.ai_builder")
 
@@ -24,19 +23,21 @@ logger = logging.getLogger("forma.ai_builder")
 class AIBuilderService:
     def __init__(self):
         self._active_tasks: Dict[str, asyncio.Task] = {}
+        self._cancelled_ids: set[str] = set()
 
     @staticmethod
     def _now() -> datetime:
         return datetime.now(timezone.utc)
 
     def cancel_generation(self, generation_id: str) -> bool:
+        self._cancelled_ids.add(generation_id)
         if generation_id in self._active_tasks:
             task = self._active_tasks[generation_id]
             task.cancel()
             del self._active_tasks[generation_id]
             logger.info("Cancelled generation %s", generation_id)
             return True
-        return False
+        return True
 
     async def create_generation_record(
         self, prompt: str, framework: str = "react", user_id: Optional[str] = None, project_id: Optional[str] = None
@@ -84,126 +85,72 @@ class AIBuilderService:
         async def update_status(
             status_val: str, progress: int, step: str, result: Optional[Dict[str, Any]] = None, error: Optional[str] = None
         ):
-            await db_manager.generations.update_one(
-                {"generation_id": generation_id},
-                {
-                    "$set": {
-                        "status": status_val,
-                        "progress": progress,
-                        "current_step": step,
-                        "result": result,
-                        "error": error,
-                        "updated_at": self._now(),
-                    }
-                },
-            )
+            try:
+                await db_manager.generations.update_one(
+                    {"generation_id": generation_id},
+                    {
+                        "$set": {
+                            "status": status_val,
+                            "progress": progress,
+                            "current_step": step,
+                            "result": result,
+                            "error": error,
+                            "updated_at": self._now(),
+                        }
+                    },
+                    upsert=True,
+                )
+            except Exception as db_exc:
+                logger.warning("Non-fatal DB status update error for generation %s: %s", generation_id, db_exc)
 
         try:
             provider = get_ai_provider()
+            p_id = project_id or str(uuid.uuid4())
+            orchestrator = AgentOrchestrator(provider=provider)
+            final_payload: Optional[Dict[str, Any]] = None
 
-            # Stage 1: Structured Requirement Analysis (15%)
-            mode_label = f"{provider.provider_name} ({provider.model_name})" if provider.is_llm else "Generic Offline Fallback"
-            yield {
-                "stage": "analyzing",
-                "progress": 15,
-                "message": f"Analyzing requirements via {mode_label}...",
-            }
-            await update_status("analyzing", 15, "Analyzing structured requirements")
-
-            spec = await analyze_prompt_requirements_async(
+            async for evt in orchestrator.execute_pipeline(
+                project_id=p_id,
                 prompt=prompt,
-                provider=provider,
+                framework=framework,
                 style_preferences=style_preferences,
-            )
+            ):
+                if generation_id in self._cancelled_ids:
+                    self._cancelled_ids.discard(generation_id)
+                    await update_status("cancelled", 0, "Generation cancelled by user", error="Cancelled")
+                    yield {"stage": "cancelled", "progress": 0, "message": "Generation was cancelled by user."}
+                    return
 
-            # Stage 2: Dynamic Architecture Planning (35%)
-            pages_list = [pg.get("name") for pg in spec.get("pages", [])]
-            roles_list = [r.get("name") for r in spec.get("roles", [])]
-            yield {
-                "stage": "planning",
-                "progress": 35,
-                "message": f"Planned {spec.get('brand_name')} ({spec.get('application_category')})...",
-                "data": {
-                    "sections": pages_list,
-                    "roles": roles_list,
-                    "entities": [e.get("name") for e in spec.get("entities", [])],
-                    "specification": spec,
-                },
-            }
-            await update_status("planning", 35, "Planning dynamic application architecture")
+                if evt.get("stage") == "_orchestrator_result":
+                    final_payload = evt
+                    continue
 
-            plan = await plan_architecture_async(spec=spec, provider=provider)
+                if evt.get("stage") == "error":
+                    await update_status("failed", 0, "Generation failed", error=evt.get("message"))
+                    yield evt
+                    return
 
-            # Stage 3: Design System & File Manifest (50%)
-            yield {
-                "stage": "designing",
-                "progress": 50,
-                "message": f"Architected {len(plan.get('planned_files', []))} files ({plan.get('layout_shell')})...",
-                "data": {
-                    "palette": spec.get("color_palette"),
-                    "architecture_plan": plan,
-                },
-            }
-            await update_status("designing", 50, "Synthesizing design tokens & file manifest")
+                await update_status(evt.get("stage", "generating"), int(evt.get("progress", 0)), evt.get("message", ""))
+                yield evt
 
-            # Stage 4: Staged File-by-File Generation (55% - 88%)
-            file_events: list[tuple[str, str]] = []
-
-            async def _collect_file(fpath: str, content: str):
-                file_events.append((fpath, content))
-
-            yield {
-                "stage": "generating",
-                "progress": 60,
-                "message": "Generating multi-file React + Backend source code...",
-            }
-            await update_status("generating", 60, "Generating multi-file source code")
-
-            gen_output = await generate_project_staged_async(
-                prompt=prompt,
-                spec=spec,
-                plan=plan,
-                provider=provider,
-                on_file_generated=_collect_file,
-            )
-            project_files = gen_output["files"]
-            validation = gen_output["validation"]
-
-            total_files = max(1, len(file_events) or len(project_files))
-            iter_items = file_events if file_events else list(project_files.items())
-            for idx, (fpath, fcontent) in enumerate(iter_items, start=1):
-                yield {
-                    "stage": "generating_files",
-                    "progress": min(88, 62 + int(26 * (idx / total_files))),
-                    "message": f"Generated {fpath}",
-                    "file": {"path": fpath, "size": len(fcontent)},
-                }
-
-            # Stage 5: Validation Gate (92%)
-            yield {
-                "stage": "validating",
-                "progress": 92,
-                "message": "Validating syntax, imports, exports, and dependencies...",
-                "data": {"validation": validation},
-            }
-            await update_status("validating", 92, "Validating generated project")
-
-            if not validation.get("valid", False):
-                err_summary = "; ".join(f"{e.get('file')}: {e.get('error')}" for e in (validation.get("errors") or [])[:4])
-                await update_status("failed", 0, "Validation failed", error=err_summary)
-                yield {
-                    "stage": "error",
-                    "progress": 0,
-                    "message": f"Generated project failed validation: {err_summary}",
-                    "data": {"validation": validation},
-                }
+            if not final_payload:
+                await update_status("failed", 0, "Orchestrator returned no output", error="Empty orchestrator result")
+                yield {"stage": "error", "progress": 0, "message": "Orchestrator finished without output."}
                 return
 
+            spec = final_payload["specification"]
+            plan = final_payload["architecture_plan"]
+            project_files = final_payload["files"]
+            validation = final_payload["validation"]
             generated_html = project_files.get("index.html") or generate_website_html(spec)
 
-            # Stage 6: Completion (100%)
+            # Guard MongoDB 16MB document ceiling: keep full workspace on disk, cap serialized blob if needed
+            total_bytes = sum(len(v.encode("utf-8", errors="ignore")) for v in project_files.values())
+            persisted_files = project_files
+            if total_bytes > 10_000_000:
+                persisted_files = {k: v for k, v in project_files.items() if len(v) < 500_000}
+
             now = self._now()
-            p_id = project_id or str(uuid.uuid4())
             brand = spec.get("brand_name") or spec.get("project_name") or "FORMA App"
             p_name = brand if len(brand) <= 40 else brand[:40]
 
@@ -212,16 +159,23 @@ class AIBuilderService:
                 "user_id": user_id or "guest",
                 "name": p_name,
                 "prompt": prompt,
-                "framework": framework if framework in {"html", "react"} else "react",
+                "framework": framework if framework in {"html", "react"} else ("html" if spec.get("frontend_stack") == "html-js" else "react"),
                 "category": spec.get("application_category") or "application",
                 "design_system": spec.get("color_palette", {}),
                 "specification": spec,
                 "architecture_plan": plan,
                 "validation": validation,
-                "ai_mode": gen_output.get("generation_mode"),
+                "build": final_payload.get("build"),
+                "runtime": final_payload.get("runtime"),
+                "project_index": final_payload.get("project_index"),
+                "file_statuses": final_payload.get("file_statuses", {}),
+                "generation_summary": final_payload.get("generation_summary", {}),
+                "tasks": final_payload.get("tasks", []),
+                "workspace_path": str(workspace_manager.get_project_root(p_id, create=False)),
+                "ai_mode": final_payload.get("generation_mode"),
                 "missing_llm_warning": spec.get("missing_llm_warning"),
                 "html": generated_html,
-                "files": project_files,
+                "files": persisted_files,
                 "device": "Desktop",
                 "status": "published",
                 "version": 1,
@@ -230,38 +184,43 @@ class AIBuilderService:
             }
 
             if user_id and user_id != "guest":
-                if project_id:
-                    await db_manager.projects.update_one(
-                        {"id": project_id},
-                        {
-                            "$set": {
-                                "name": p_name,
-                                "category": final_project["category"],
-                                "html": generated_html,
-                                "files": project_files,
-                                "design_system": spec.get("color_palette", {}),
-                                "specification": spec,
-                                "updated_at": now,
-                            }
-                        },
-                    )
-                else:
-                    await db_manager.projects.insert_one(final_project)
-                    await db_manager.project_versions.insert_one({
-                        "id": str(uuid.uuid4()),
-                        "project_id": p_id,
-                        "version_number": 1,
-                        "prompt": prompt,
-                        "html": generated_html,
-                        "files": project_files,
-                        "created_at": now,
-                    })
+                try:
+                    if project_id:
+                        await db_manager.projects.update_one(
+                            {"id": project_id},
+                            {
+                                "$set": {
+                                    "name": p_name,
+                                    "category": final_project["category"],
+                                    "html": generated_html,
+                                    "files": persisted_files,
+                                    "design_system": spec.get("color_palette", {}),
+                                    "specification": spec,
+                                    "updated_at": now,
+                                }
+                            },
+                        )
+                    else:
+                        await db_manager.projects.insert_one(final_project)
+                        await db_manager.project_versions.insert_one({
+                            "id": str(uuid.uuid4()),
+                            "project_id": p_id,
+                            "version_number": 1,
+                            "prompt": prompt,
+                            "html": generated_html,
+                            "files": persisted_files,
+                            "created_at": now,
+                        })
+                except Exception as persist_exc:
+                    logger.warning("Non-fatal project persistence warning for %s: %s", p_id, persist_exc)
 
             await update_status("complete", 100, "Website generation complete!", result=final_project)
             yield {
                 "stage": "complete",
+                "agent": "testing",
                 "progress": 100,
-                "message": "Dynamic application generation complete!",
+                "message": "Dynamic multi-agent generation complete!",
+                "tasks": final_payload.get("tasks", []),
                 "data": final_project,
             }
 
@@ -290,19 +249,24 @@ class AIBuilderService:
         spec = project.get("specification") or {}
 
         has_react_files = any(k.endswith(".jsx") or k.endswith(".tsx") for k in current_files)
+        modified_paths: list[str] = []
+        summary: str = "Applied AI modifications."
         try:
             if has_react_files:
-                updated_files, _modified_paths, _summary = await modify_project_files_async(
+                updated_files, modified_paths, summary = await modify_project_files_async(
                     files=current_files,
                     instruction=instruction,
                     spec=spec,
                     selected_element=selected_element,
+                    project_id=project_id,
                 )
                 updated_html = updated_files.get("index.html") or current_html
             else:
                 updated_files = current_files or {"index.html": current_html}
                 updated_html = await modify_website_html_async(current_html, instruction, selected_element)
                 updated_files["index.html"] = updated_html
+                modified_paths = ["index.html"]
+                summary = f"Updated index.html for: {instruction[:80]}"
         except RuntimeError as exc:
             raise HTTPException(
                 status_code=422,
@@ -322,7 +286,18 @@ class AIBuilderService:
             version_prompt=instruction,
         )
 
-        return updated_project
+        # Sync incremental edit to workspace & record git checkpoint
+        try:
+            workspace_manager.sync_files(project_id, updated_files)
+            workspace_manager.create_git_checkpoint(project_id, f"Edit: {instruction[:60]}")
+        except Exception as exc:
+            logger.debug("Workspace sync notice on edit: %s", exc)
+
+        return {
+            **updated_project,
+            "modified_paths": modified_paths,
+            "modification_summary": summary,
+        }
 
     async def edit_stateless_files(
         self,

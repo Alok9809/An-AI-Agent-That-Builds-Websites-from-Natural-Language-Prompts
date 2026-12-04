@@ -8,3 +8,4 @@ __pycache__/
 *credentials*.txt
 env_credentials.txt
 .pytest_cache/
+workspaces/

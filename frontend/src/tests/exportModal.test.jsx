@@ -20,31 +20,19 @@ describe('ExportModal Component', () => {
     expect(container.firstChild).toBeNull()
   })
 
-  it('renders modal dialog when isOpen is true', () => {
+  it('renders modal dialog without Deploy Integrations tab when isOpen is true', () => {
     render(<ExportModal isOpen={true} />)
     expect(screen.getByRole('dialog')).toBeDefined()
-    expect(screen.getByText('Export & Deploy Website')).toBeDefined()
-    expect(screen.getByText('Download .ZIP')).toBeDefined()
-    expect(screen.getByText('Deploy Integrations')).toBeDefined()
+    expect(screen.getByText('Export Website')).toBeDefined()
+    expect(screen.queryByText('Deploy Integrations')).toBeNull()
   })
 
-  it('displays the file manifest list in Download tab', () => {
+  it('displays the file manifest list in Export modal', () => {
     render(<ExportModal isOpen={true} />)
     expect(screen.getByText('index.html')).toBeDefined()
     expect(screen.getByText('style.css')).toBeDefined()
     expect(screen.getByText('script.js')).toBeDefined()
     expect(screen.getByText('README.md')).toBeDefined()
-  })
-
-  it('switches to Deploy Integrations tab showing Vercel and Netlify', () => {
-    render(<ExportModal isOpen={true} />)
-    const deployTab = screen.getByText('Deploy Integrations')
-    fireEvent.click(deployTab)
-
-    expect(screen.getByText('Deploy to Vercel')).toBeDefined()
-    expect(screen.getByText('Deploy to Netlify (Drag & Drop)')).toBeDefined()
-    expect(screen.getByText('npx vercel deploy')).toBeDefined()
-    expect(screen.getByText('npx netlify deploy --prod')).toBeDefined()
   })
 
   it('calls onClose when clicking close button or pressing Escape', () => {

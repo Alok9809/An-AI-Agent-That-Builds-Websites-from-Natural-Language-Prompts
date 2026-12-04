@@ -1,3 +1,4 @@
+import ast
 import json
 import logging
 import re
@@ -17,6 +18,65 @@ SUPPORTED_FRONTEND_PACKAGES = {
     "tailwind-merge",
     "react-router-dom",
 }
+
+REACT_HOOK_NAMES = ("useState", "useEffect", "useMemo", "useCallback", "useRef", "useReducer", "useContext")
+REACT_IMPORT_RE = re.compile(r"""^\s*import\s+([^\n;]+?)\s+from\s+['"]react['"]\s*;?""", re.MULTILINE)
+
+
+def _strip_js_comments_and_strings(code: str) -> str:
+    """Masks JS/JSX comments & strings to avoid false-positive hook detection inside text."""
+    out = re.sub(r"//[^\n]*", " ", code or "")
+    out = re.sub(r"/\*[\s\S]*?\*/", " ", out)
+    return out
+
+
+def _find_missing_react_hooks(code: str) -> List[str]:
+    """Returns React hooks invoked bare (not via `React.`) without being imported or locally declared."""
+    if not code:
+        return []
+    imported_from_react: Set[str] = set()
+    for m in REACT_IMPORT_RE.finditer(code):
+        clause = m.group(1) or ""
+        brace_m = re.search(r"\{([^}]+)\}", clause)
+        if brace_m:
+            for item in brace_m.group(1).split(","):
+                local_id = item.strip().split(" as ")[-1].strip()
+                if local_id:
+                    imported_from_react.add(local_id)
+
+    scrubbed = _strip_js_comments_and_strings(code)
+    missing: List[str] = []
+    for hook in REACT_HOOK_NAMES:
+        if hook in imported_from_react:
+            continue
+        # Ignore React.useState(...) or local declarations `function useX` / `const useX =`
+        if re.search(rf"(?<![.\w$])\b{hook}\s*\(", scrubbed) and not re.search(
+            rf"\b(?:function|const|let|var)\s+{hook}\b", scrubbed
+        ):
+            missing.append(hook)
+    return missing
+
+
+def _repair_missing_react_hook_imports(code: str, missing_hooks: List[str]) -> str:
+    """Safely adds missing React hook named imports into the `'react'` import statement."""
+    if not missing_hooks:
+        return code
+    hooks_list = ", ".join(missing_hooks)
+    m = REACT_IMPORT_RE.search(code)
+    if m:
+        clause = (m.group(1) or "").strip()
+        brace_m = re.search(r"\{([^}]*)\}", clause)
+        if brace_m:
+            existing = [x.strip() for x in brace_m.group(1).split(",") if x.strip()]
+            merged = ", ".join(list(dict.fromkeys(existing + missing_hooks)))
+            new_clause = clause[: brace_m.start()] + f"{{ {merged} }}" + clause[brace_m.end() :]
+        elif clause:
+            new_clause = f"{clause}, {{ {hooks_list} }}"
+        else:
+            new_clause = f"React, {{ {hooks_list} }}"
+        replacement = f"import {new_clause} from 'react';"
+        return code[: m.start()] + replacement + code[m.end() :]
+    return f"import React, {{ {hooks_list} }} from 'react';\n" + code
 
 IMPORT_STMT_RE = re.compile(
     r"""^\s*import\s+([\s\S]*?)\s+from\s+['"]([^'"]+)['"]|^\s*import\s+['"]([^'"]+)['"]""",
@@ -81,6 +141,41 @@ def _parse_import_clause(clause: str) -> Tuple[Optional[str], List[str]]:
         default_name = clause.strip()
 
     return default_name, named_imports
+
+
+def _extract_local_import_bindings(clause: str) -> List[str]:
+    """Returns local identifiers declared by an ES import clause to catch duplicate declarations."""
+    clause = (clause or "").strip()
+    if not clause:
+        return []
+    bindings: List[str] = []
+    brace_match = re.search(r"\{([^}]+)\}", clause)
+    if brace_match:
+        for part in brace_match.group(1).split(","):
+            item = part.strip()
+            if not item:
+                continue
+            local_name = item.split(" as ")[-1].strip() if " as " in item else item
+            if local_name:
+                bindings.append(local_name)
+        prefix = clause[: brace_match.start()].strip().rstrip(",").strip()
+        if prefix and "*" not in prefix:
+            bindings.append(prefix)
+    else:
+        ns_match = re.match(r"^\*\s+as\s+([A-Za-z0-9_$]+)$", clause)
+        if ns_match:
+            bindings.append(ns_match.group(1))
+        elif "," in clause:
+            for seg in clause.split(","):
+                seg = seg.strip()
+                ns_sub = re.match(r"^\*\s+as\s+([A-Za-z0-9_$]+)$", seg)
+                if ns_sub:
+                    bindings.append(ns_sub.group(1))
+                elif seg and "*" not in seg:
+                    bindings.append(seg)
+        elif "*" not in clause:
+            bindings.append(clause)
+    return bindings
 
 
 def _check_balanced_delimiters(code: str) -> Optional[str]:
@@ -169,16 +264,26 @@ def _check_balanced_delimiters(code: str) -> Optional[str]:
     return None
 
 
-def validate_project_files(files: Dict[str, str]) -> Dict[str, Any]:
+def _check_empty_critical_file(path: str, text: str) -> bool:
+    is_critical = (
+        path.startswith(("src/pages/", "src/hooks/", "src/services/", "src/data/"))
+        or path in {"src/App.jsx", "src/main.jsx", "package.json", "index.html", "backend/main.py", "backend/server.js"}
+        or (path.startswith("backend/") and path.endswith((".py", ".js")))
+    )
+    return is_critical and not (text or "").strip()
+
+
+def validate_project_files(
+    files: Dict[str, str],
+    plan: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """
-    Validates generated project files for:
-    - Markdown fence leakage
-    - package.json validity & declared dependencies
-    - React classic-runtime import compatibility
-    - Relative module import resolution & matching default/named exports
-    - Unsupported or undeclared external packages
-    - Basic brace/paren syntax balance
-    - HTML script/XSS safety checks
+    Executes Level 1 (structural & manifest contracts) and Level 2 (syntax, imports, exports, dependencies):
+    - Required files exist & zero duplicate planned paths
+    - No circular or missing architecture dependencies
+    - Expected default/named exports match ArchitecturePlan contracts
+    - Markdown fence leakage, brace/paren balance, duplicate import bindings
+    - Python AST parsing & relative JS import resolution
     """
     cleaned_files: Dict[str, str] = {}
     errors: List[Dict[str, str]] = []
@@ -188,7 +293,11 @@ def validate_project_files(files: Dict[str, str]) -> Dict[str, Any]:
         text = strip_code_fences(content) if not path.endswith(".md") else content
         if path.endswith(".jsx") and "import React" not in text and "react" not in text[:160].lower():
             text = "import React from 'react';\n" + text
+        if _check_empty_critical_file(path, text):
+            errors.append({"file": path, "error": f"Level 1 Structural Error: critical file '{path}' is empty"})
         cleaned_files[path] = text
+
+    has_react_files = any(k.endswith((".jsx", ".tsx")) for k in cleaned_files) or any(k.startswith("src/") for k in cleaned_files)
 
     declared_deps: Set[str] = set()
     if "package.json" in cleaned_files:
@@ -201,8 +310,28 @@ def validate_project_files(files: Dict[str, str]) -> Dict[str, Any]:
                 declared_deps.update(pkg.get("devDependencies", {}).keys())
         except json.JSONDecodeError as exc:
             errors.append({"file": "package.json", "error": f"Invalid JSON: {exc}"})
-    else:
+    elif has_react_files:
         errors.append({"file": "package.json", "error": "Missing package.json"})
+
+    backend_declared_deps: Set[str] = set()
+    if "backend/package.json" in cleaned_files:
+        try:
+            bpkg = json.loads(cleaned_files["backend/package.json"])
+            if not isinstance(bpkg, dict):
+                errors.append({"file": "backend/package.json", "error": "backend/package.json must be a JSON object"})
+            else:
+                backend_declared_deps.update((bpkg.get("dependencies") or {}).keys())
+                backend_declared_deps.update((bpkg.get("devDependencies") or {}).keys())
+        except json.JSONDecodeError as exc:
+            errors.append({"file": "backend/package.json", "error": f"Invalid JSON in backend/package.json: {exc}"})
+
+    # Level 2 Python syntax AST validation
+    for py_path, py_text in cleaned_files.items():
+        if py_path.endswith(".py"):
+            try:
+                ast.parse(py_text, filename=py_path)
+            except SyntaxError as exc:
+                errors.append({"file": py_path, "error": f"Python syntax error at line {exc.lineno}: {exc.msg}"})
 
     if "src/App.jsx" not in cleaned_files and "src/App.js" not in cleaned_files and "index.html" not in cleaned_files:
         errors.append({"file": "src/App.jsx", "error": "Missing root application entrypoint src/App.jsx"})
@@ -236,11 +365,29 @@ def validate_project_files(files: Dict[str, str]) -> Dict[str, Any]:
             if not has_def:
                 errors.append({"file": path, "error": f"{path} must include an `export default` component"})
 
+        if path.startswith("src/") and not path.endswith(".d.ts"):
+            missing_hooks = _find_missing_react_hooks(text)
+            for hook in missing_hooks:
+                errors.append({
+                    "file": path,
+                    "error": f"Uses React hook '{hook}' without importing it from 'react'",
+                })
+
+        seen_import_bindings: Set[str] = set()
         for m in IMPORT_STMT_RE.finditer(text):
             clause = m.group(1) or ""
             imp = m.group(2) or m.group(3) or ""
             if not imp:
                 continue
+
+            for local_sym in _extract_local_import_bindings(clause):
+                if local_sym in seen_import_bindings:
+                    errors.append({
+                        "file": path,
+                        "error": f"Identifier '{local_sym}' has already been declared (duplicate import)",
+                    })
+                else:
+                    seen_import_bindings.add(local_sym)
 
             if imp.startswith("."):
                 resolved = _resolve_relative_path(path, imp)
@@ -267,7 +414,15 @@ def validate_project_files(files: Dict[str, str]) -> Dict[str, Any]:
                             })
             else:
                 pkg_root = imp.split("/")[0] if not imp.startswith("@") else "/".join(imp.split("/")[:2])
-                if not path.startswith("src/"):
+                if path.startswith("backend/"):
+                    node_builtins = {"fs", "path", "crypto", "http", "https", "url", "os", "util", "stream", "events", "assert", "test"}
+                    if not imp.startswith("node:") and pkg_root not in node_builtins:
+                        if backend_declared_deps and pkg_root not in backend_declared_deps:
+                            errors.append({
+                                "file": path,
+                                "error": f"Backend file imports '{pkg_root}' missing from backend/package.json",
+                            })
+                elif not path.startswith("src/"):
                     if declared_deps and pkg_root not in declared_deps:
                         errors.append({
                             "file": path,
@@ -281,11 +436,44 @@ def validate_project_files(files: Dict[str, str]) -> Dict[str, Any]:
                 elif declared_deps and pkg_root not in declared_deps and pkg_root not in {"react", "react-dom", "react-router-dom"}:
                     warnings.append(f"{path} imports '{pkg_root}' which is not listed in package.json dependencies.")
 
+    # Level 1 & Level 2 Architecture Manifest Contract Verification (when plan provided)
+    if plan and isinstance(plan, dict):
+        dep_health = plan.get("dependency_health") or {}
+        for dup in dep_health.get("duplicate_paths") or []:
+            errors.append({"file": dup, "error": f"Duplicate planned path detected in architecture manifest: '{dup}'"})
+        for mdep in dep_health.get("missing_dependencies") or []:
+            warnings.append(f"Architecture manifest references missing dependency {mdep.get('missing_dependency')} from {mdep.get('file')}")
+        for cyc in dep_health.get("circular_dependencies") or []:
+            errors.append({"file": cyc, "error": f"Circular dependency detected involving '{cyc}'"})
+
+        for pf in plan.get("planned_files") or []:
+            pf_path = pf.get("path") if isinstance(pf, dict) else getattr(pf, "path", "")
+            pf_layer = pf.get("layer") if isinstance(pf, dict) else getattr(pf, "layer", "")
+            pf_exports = (pf.get("exports") if isinstance(pf, dict) else getattr(pf, "exports", [])) or []
+            if not pf_path:
+                continue
+            if pf_path not in cleaned_files and pf_layer in {"config", "data", "hook", "page", "entry", "backend"}:
+                errors.append({"file": pf_path, "error": f"Level 1 Missing File: planned '{pf_path}' was not generated"})
+                continue
+            if pf_path in exports_index and pf_exports:
+                has_def, named_exports = exports_index[pf_path]
+                for exp in pf_exports:
+                    exp_s = str(exp).strip()
+                    if exp_s.startswith("default "):
+                        if not has_def:
+                            errors.append({"file": pf_path, "error": f"Contract mismatch: '{pf_path}' must export default component ({exp_s})"})
+                    elif exp_s and exp_s not in named_exports:
+                        warnings.append(f"Contract export '{exp_s}' not explicitly matched in {pf_path}")
+
     return {
         "valid": len(errors) == 0,
         "errors": errors,
         "warnings": warnings,
         "files": cleaned_files,
+        "levels": {
+            "level_1_structural": not any("Missing" in e.get("error", "") or "empty" in e.get("error", "").lower() or "Duplicate planned" in e.get("error", "") for e in errors),
+            "level_2_static_code": len(errors) == 0,
+        },
     }
 
 
@@ -303,21 +491,47 @@ async def repair_project_files_async(
     if not errors:
         return repaired, repair_notes
 
+    # First deterministically fix missing React hook imports (e.g. `useState is not defined`)
+    for path, content in list(repaired.items()):
+        if path.endswith((".jsx", ".tsx", ".js", ".ts")) and not path.startswith("backend/"):
+            missing_hooks = _find_missing_react_hooks(content)
+            if missing_hooks:
+                repaired[path] = _repair_missing_react_hook_imports(content, missing_hooks)
+                repair_notes.append(f"Added React hook import(s) ({', '.join(missing_hooks)}) to {path}")
+
+    # Re-evaluate remaining errors after deterministic hook repair
+    remaining_check = validate_project_files(repaired)
+    errors = remaining_check.get("errors") or []
+    if not errors:
+        return remaining_check["files"], repair_notes
+
     if provider and provider.is_llm:
         by_file: Dict[str, List[str]] = {}
         for err in errors:
             by_file.setdefault(err["file"], []).append(err["error"])
 
+        exports_map: Dict[str, Dict[str, Any]] = {}
+        for fpath, text in repaired.items():
+            if fpath.endswith((".js", ".jsx", ".ts", ".tsx")):
+                has_def, named_exps = _extract_exports(text)
+                exports_map[fpath] = {"has_default": has_def, "named_exports": sorted(named_exps)}
+
         file_manifest = sorted(repaired.keys())
         for fpath, ferrs in list(by_file.items())[:5]:
             if fpath not in repaired:
                 continue
+            relevant_targets = {
+                t: exports_map[t]
+                for t in exports_map
+                if any(t in err for err in ferrs)
+            }
             prompt = (
                 f"Fix all errors in `{fpath}`.\n"
                 "Errors found:\n- " + "\n- ".join(ferrs) + "\n\n"
-                f"Available project files:\n{json.dumps(file_manifest)}\n\n"
-                f"Current content of `{fpath}`:\n```\n{repaired[fpath]}\n```\n\n"
-                "Return ONLY the complete corrected file source code with no markdown fences."
+                + (f"Actual exports of referenced modules:\n{json.dumps(relevant_targets, indent=2)}\n\n" if relevant_targets else "")
+                + f"Available project files:\n{json.dumps(file_manifest)}\n\n"
+                + f"Current content of `{fpath}`:\n```\n{repaired[fpath]}\n```\n\n"
+                + "Return ONLY the complete corrected file source code with no markdown fences."
             )
             try:
                 fixed_code = await provider.generate(
@@ -331,5 +545,23 @@ async def repair_project_files_async(
                     repair_notes.append(f"LLM repaired {fpath}")
             except Exception as exc:
                 logger.warning("Auto-repair failed for %s: %s", fpath, exc)
+
+    # Structural export-contract alignment when health.test.js expects createApp from server.js
+    if "backend/server.js" in repaired and "backend/tests/health.test.js" in repaired:
+        server_code = repaired["backend/server.js"]
+        test_code = repaired["backend/tests/health.test.js"]
+        has_def_srv, named_srv = _extract_exports(server_code)
+        if "createApp" in test_code and "createApp" not in named_srv:
+            if re.search(r"\b(?:const|let|var)\s+app\b", server_code):
+                repaired["backend/server.js"] = (
+                    server_code.rstrip() + "\n\nexport function createApp() {\n  return app;\n}\n"
+                )
+                repair_notes.append("Added createApp() export wrapper to backend/server.js")
+            elif has_def_srv:
+                repaired["backend/tests/health.test.js"] = test_code.replace(
+                    "import { createApp } from '../server.js';",
+                    "import app from '../server.js';\nconst createApp = () => app;",
+                )
+                repair_notes.append("Aligned backend/tests/health.test.js import to backend/server.js default export")
 
     return repaired, repair_notes

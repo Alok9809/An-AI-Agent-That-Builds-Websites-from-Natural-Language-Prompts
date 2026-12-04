@@ -40,6 +40,8 @@ class ProjectResponse(BaseModel):
     device: str = "Desktop"
     status: str = "published"
     version: int = 1
+    modified_paths: Optional[List[str]] = None
+    modification_summary: Optional[str] = None
     created_at: datetime
     updated_at: datetime
 

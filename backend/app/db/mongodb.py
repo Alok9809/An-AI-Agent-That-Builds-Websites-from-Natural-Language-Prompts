@@ -1,12 +1,41 @@
 import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
+import certifi
 import motor.motor_asyncio
 from pymongo import ASCENDING
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import (
+    AutoReconnect,
+    ConnectionFailure,
+    DuplicateKeyError,
+    ExecutionTimeout,
+    NetworkTimeout,
+    PyMongoError,
+    ServerSelectionTimeoutError,
+)
 from app.core.config import settings
 
 logger = logging.getLogger("forma.db")
+
+
+def _is_connection_or_tls_error(exc: Exception) -> bool:
+    if isinstance(exc, DuplicateKeyError):
+        return False
+    if isinstance(
+        exc,
+        (
+            AutoReconnect,
+            ConnectionFailure,
+            ServerSelectionTimeoutError,
+            NetworkTimeout,
+            ExecutionTimeout,
+        ),
+    ):
+        return True
+    if isinstance(exc, PyMongoError):
+        msg = str(exc).lower()
+        return any(tok in msg for tok in ("ssl", "tls", "handshake", "socket", "timeout", "timed out", "connection"))
+    return False
 
 
 class InMemoryAsyncCursor:
@@ -129,10 +158,11 @@ class InMemoryAsyncCollection:
             inserted_id = item["_id"]
         return InsertResult()
 
-    async def update_one(self, query: Dict[str, Any], update: Dict[str, Any]):
+    async def update_one(self, query: Dict[str, Any], update: Dict[str, Any], upsert: bool = False):
         class UpdateResult:
             matched_count = 0
             modified_count = 0
+            upserted_id = None
 
         res = UpdateResult()
         for doc in self._docs:
@@ -143,6 +173,15 @@ class InMemoryAsyncCollection:
                         doc[k] = v
                     res.modified_count += 1
                 break
+        if res.matched_count == 0 and upsert:
+            new_doc: Dict[str, Any] = {}
+            for k, v in query.items():
+                if not k.startswith("$") and not isinstance(v, dict):
+                    new_doc[k] = v
+            if "$set" in update and isinstance(update["$set"], dict):
+                new_doc.update(update["$set"])
+            inserted = await self.insert_one(new_doc)
+            res.upserted_id = inserted.inserted_id
         return res
 
     async def delete_one(self, query: Dict[str, Any]):
@@ -168,6 +207,180 @@ class InMemoryAsyncCollection:
         return res
 
 
+class ResilientCursor:
+    """Wraps a Motor cursor and transparently fails over to InMemoryAsyncCollection on network/TLS drops."""
+
+    def __init__(self, manager: "MongoDBManager", name: str, query: Optional[Dict[str, Any]], primary_cursor: Any, fallback_coll: InMemoryAsyncCollection):
+        self._manager = manager
+        self._name = name
+        self._query = query
+        self._primary_cursor = primary_cursor
+        self._fallback_coll = fallback_coll
+        self._ops: List[tuple] = []
+        self._active_cursor: Any = None
+
+    def sort(self, key_or_list: Any, direction: int = 1):
+        self._ops.append(("sort", (key_or_list, direction)))
+        if self._primary_cursor is not None:
+            self._primary_cursor = self._primary_cursor.sort(key_or_list, direction)
+        return self
+
+    def limit(self, n: int):
+        self._ops.append(("limit", (n,)))
+        if self._primary_cursor is not None:
+            self._primary_cursor = self._primary_cursor.limit(n)
+        return self
+
+    def skip(self, n: int):
+        self._ops.append(("skip", (n,)))
+        if self._primary_cursor is not None:
+            self._primary_cursor = self._primary_cursor.skip(n)
+        return self
+
+    def _build_fallback_cursor(self) -> InMemoryAsyncCursor:
+        cursor = self._fallback_coll.find(self._query)
+        for op, args in self._ops:
+            cursor = getattr(cursor, op)(*args)
+        return cursor
+
+    async def to_list(self, length: Optional[int] = None) -> List[Dict[str, Any]]:
+        if self._manager._use_fallback or self._primary_cursor is None:
+            return await self._build_fallback_cursor().to_list(length)
+        try:
+            return await self._primary_cursor.to_list(length)
+        except Exception as exc:
+            if _is_connection_or_tls_error(exc):
+                self._manager._activate_fallback(f"{self._name}.find.to_list", exc)
+                return await self._build_fallback_cursor().to_list(length)
+            raise
+
+    def __aiter__(self):
+        if self._manager._use_fallback or self._primary_cursor is None:
+            self._active_cursor = self._build_fallback_cursor().__aiter__()
+        else:
+            self._active_cursor = self._primary_cursor.__aiter__()
+        return self
+
+    async def __anext__(self):
+        try:
+            return await self._active_cursor.__anext__()
+        except StopAsyncIteration:
+            raise
+        except Exception as exc:
+            if _is_connection_or_tls_error(exc):
+                self._manager._activate_fallback(f"{self._name}.find.__anext__", exc)
+                self._active_cursor = self._build_fallback_cursor().__aiter__()
+                return await self._active_cursor.__anext__()
+            raise
+
+
+class ResilientMongoCollection:
+    """
+    Proxies Motor collection calls with live-session in-memory shadowing and
+    automatic failover when MongoDB Atlas throws TLS/AutoReconnect errors mid-flight.
+    """
+
+    def __init__(self, manager: "MongoDBManager", name: str, primary: Any, fallback: InMemoryAsyncCollection):
+        self._manager = manager
+        self._name = name
+        self._primary = primary
+        self._fallback = fallback
+
+    async def create_index(self, keys: Any, unique: bool = False, **kwargs):
+        await self._fallback.create_index(keys, unique=unique, **kwargs)
+        if self._manager._use_fallback or self._primary is None:
+            return f"{self._name}_idx"
+        try:
+            return await self._primary.create_index(keys, unique=unique, **kwargs)
+        except Exception as exc:
+            if _is_connection_or_tls_error(exc):
+                self._manager._activate_fallback(f"{self._name}.create_index", exc)
+                return f"{self._name}_idx"
+            raise
+
+    def find(self, query: Optional[Dict[str, Any]] = None) -> ResilientCursor:
+        primary_cursor = None if (self._manager._use_fallback or self._primary is None) else self._primary.find(query or {})
+        return ResilientCursor(self._manager, self._name, query, primary_cursor, self._fallback)
+
+    async def find_one(self, query: Dict[str, Any], *args, **kwargs) -> Optional[Dict[str, Any]]:
+        if self._manager._use_fallback or self._primary is None:
+            return await self._fallback.find_one(query)
+        try:
+            doc = await self._primary.find_one(query, *args, **kwargs)
+            if doc is None:
+                return await self._fallback.find_one(query)
+            return doc
+        except Exception as exc:
+            if _is_connection_or_tls_error(exc):
+                self._manager._activate_fallback(f"{self._name}.find_one", exc)
+                return await self._fallback.find_one(query)
+            raise
+
+    async def insert_one(self, doc: Dict[str, Any], *args, **kwargs):
+        if self._manager._use_fallback or self._primary is None:
+            return await self._fallback.insert_one(doc)
+        try:
+            res = await self._primary.insert_one(doc, *args, **kwargs)
+            try:
+                await self._fallback.insert_one(dict(doc))
+            except Exception:
+                pass
+            return res
+        except Exception as exc:
+            if _is_connection_or_tls_error(exc):
+                self._manager._activate_fallback(f"{self._name}.insert_one", exc)
+                return await self._fallback.insert_one(doc)
+            raise
+
+    async def update_one(self, query: Dict[str, Any], update: Dict[str, Any], upsert: bool = False, *args, **kwargs):
+        if self._manager._use_fallback or self._primary is None:
+            return await self._fallback.update_one(query, update, upsert=upsert)
+        try:
+            res = await self._primary.update_one(query, update, upsert=upsert, *args, **kwargs)
+            try:
+                await self._fallback.update_one(query, update, upsert=True)
+            except Exception:
+                pass
+            return res
+        except Exception as exc:
+            if _is_connection_or_tls_error(exc):
+                self._manager._activate_fallback(f"{self._name}.update_one", exc)
+                return await self._fallback.update_one(query, update, upsert=True)
+            raise
+
+    async def delete_one(self, query: Dict[str, Any], *args, **kwargs):
+        if self._manager._use_fallback or self._primary is None:
+            return await self._fallback.delete_one(query)
+        try:
+            res = await self._primary.delete_one(query, *args, **kwargs)
+            try:
+                await self._fallback.delete_one(query)
+            except Exception:
+                pass
+            return res
+        except Exception as exc:
+            if _is_connection_or_tls_error(exc):
+                self._manager._activate_fallback(f"{self._name}.delete_one", exc)
+                return await self._fallback.delete_one(query)
+            raise
+
+    async def delete_many(self, query: Dict[str, Any], *args, **kwargs):
+        if self._manager._use_fallback or self._primary is None:
+            return await self._fallback.delete_many(query)
+        try:
+            res = await self._primary.delete_many(query, *args, **kwargs)
+            try:
+                await self._fallback.delete_many(query)
+            except Exception:
+                pass
+            return res
+        except Exception as exc:
+            if _is_connection_or_tls_error(exc):
+                self._manager._activate_fallback(f"{self._name}.delete_many", exc)
+                return await self._fallback.delete_many(query)
+            raise
+
+
 class MongoDBManager:
     def __init__(self):
         self.client: Optional[motor.motor_asyncio.AsyncIOMotorClient] = None
@@ -176,12 +389,26 @@ class MongoDBManager:
         self._use_fallback: bool = False
         self._mock_collections: Dict[str, InMemoryAsyncCollection] = {}
 
+    def _get_mock_collection(self, name: str) -> InMemoryAsyncCollection:
+        if name not in self._mock_collections:
+            self._mock_collections[name] = InMemoryAsyncCollection(name)
+        return self._mock_collections[name]
+
+    def _activate_fallback(self, operation: str, exc: Exception):
+        if not self._use_fallback:
+            logger.warning(
+                "MongoDB connection/TLS error during %s (%s). Falling back to resilient in-memory store for this session.",
+                operation,
+                exc,
+            )
+        self.is_connected = False
+        self._use_fallback = True
+
     def get_collection(self, name: str):
+        fallback = self._get_mock_collection(name)
         if self._use_fallback or not self.is_connected or self.db is None:
-            if name not in self._mock_collections:
-                self._mock_collections[name] = InMemoryAsyncCollection(name)
-            return self._mock_collections[name]
-        return self.db[name]
+            return fallback
+        return ResilientMongoCollection(self, name, self.db[name], fallback)
 
     @property
     def users(self):
@@ -216,12 +443,23 @@ class MongoDBManager:
         return self.get_collection("conversations")
 
     async def connect(self):
-        """Initializes connection to MongoDB Atlas / server with fallback."""
+        """Initializes connection to MongoDB Atlas / server with explicit TLS & resilient fallback."""
         try:
-            self.client = motor.motor_asyncio.AsyncIOMotorClient(
-                settings.MONGODB_URI,
-                serverSelectionTimeoutMS=2000,
-            )
+            uri = settings.MONGODB_URI or ""
+            uri_lower = uri.lower()
+            client_kwargs: Dict[str, Any] = {
+                "serverSelectionTimeoutMS": 3000,
+                "connectTimeoutMS": 5000,
+                "socketTimeoutMS": 10000,
+                "maxIdleTimeMS": 45000,
+                "retryWrites": True,
+                "retryReads": True,
+            }
+            if "mongodb+srv://" in uri_lower or "tls=true" in uri_lower or "ssl=true" in uri_lower:
+                client_kwargs["tls"] = True
+                client_kwargs["tlsCAFile"] = certifi.where()
+
+            self.client = motor.motor_asyncio.AsyncIOMotorClient(uri, **client_kwargs)
             # Test connectivity
             await self.client.admin.command("ping")
             self.db = self.client[settings.MONGODB_DATABASE]
@@ -232,8 +470,7 @@ class MongoDBManager:
             await self.seed_demo_user()
         except Exception as exc:
             logger.warning(
-                "Could not connect to live MongoDB (%s). Using resilient memory-backed store for sessions/users: %s",
-                settings.MONGODB_URI,
+                "Could not connect to live MongoDB. Using resilient memory-backed store for sessions/users: %s",
                 exc,
             )
             self.is_connected = False
