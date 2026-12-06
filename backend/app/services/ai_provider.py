@@ -1,5 +1,6 @@
 import abc
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import logging
 import os
@@ -535,6 +536,25 @@ class LocalOllamaProvider(BaseAIProvider):
         self.max_output_tokens = max_output_tokens if max_output_tokens is not None else settings.AI_MAX_OUTPUT_TOKENS
         self._concurrency = concurrency
         self.api_key = "ollama"
+        self._http_client: Optional[httpx.AsyncClient] = None
+        self._http_loop_id: Optional[int] = None
+
+    @asynccontextmanager
+    async def _pooled_client(self, timeout: httpx.Timeout):
+        """Reuses a persistent keep-alive HTTP client per running event loop to cut local Ollama TCP overhead."""
+        try:
+            loop_id = id(asyncio.get_running_loop())
+        except RuntimeError:
+            loop_id = None
+        if self._http_client is None or self._http_client.is_closed or self._http_loop_id != loop_id:
+            self._http_client = httpx.AsyncClient(
+                timeout=timeout,
+                limits=httpx.Limits(max_keepalive_connections=4, max_connections=10),
+            )
+            self._http_loop_id = loop_id
+        else:
+            self._http_client.timeout = timeout
+        yield self._http_client
 
     @property
     def max_concurrency(self) -> int:
@@ -719,7 +739,7 @@ class LocalOllamaProvider(BaseAIProvider):
         include_effort = True
         include_options = True
 
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with self._pooled_client(timeout) as client:
             for attempt in range(2):
                 payload = self._build_payload(
                     prompt=prompt,
@@ -821,7 +841,7 @@ class LocalOllamaProvider(BaseAIProvider):
         )
         in_think = False
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
+            async with self._pooled_client(timeout) as client:
                 async with client.stream("POST", self.chat_url, json=payload) as resp:
                     if resp.status_code >= 400:
                         body = await resp.aread()

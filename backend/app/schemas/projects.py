@@ -71,6 +71,7 @@ class BuilderStatelessEditRequest(BaseModel):
     files: Dict[str, str]
     specification: Optional[Dict[str, Any]] = None
     selected_element: Optional[Dict[str, Any]] = None
+    project_id: Optional[str] = None
 
 
 class GenerationCreateRequest(BaseModel):

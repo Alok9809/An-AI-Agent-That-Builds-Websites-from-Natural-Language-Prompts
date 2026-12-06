@@ -26,6 +26,8 @@ class Settings(BaseSettings):
         default="forma_db",
         description="MongoDB database name",
     )
+    MONGODB_SERVER_SELECTION_TIMEOUT_MS: int = 15000
+    MONGODB_CONNECT_TIMEOUT_MS: int = 10000
 
     # Networking & CORS
     FRONTEND_ORIGIN: str = Field(
@@ -89,9 +91,10 @@ class Settings(BaseSettings):
     AI_MAX_OUTPUT_TOKENS: Optional[int] = None  # None preserves Modelfile num_predict/default
     AI_GENERATION_CONCURRENCY: int = 2
     AI_LOCAL_CONCURRENCY: int = 1
-    AI_PLAN_ARCHITECTURE_WITH_LOCAL_LLM: bool = True
+    AI_PLAN_ARCHITECTURE_WITH_LOCAL_LLM: bool = False
     AI_ENABLE_BACKEND_LLM: bool = True
     AI_ENABLE_INTEGRATION_AGENT: bool = True
+    AI_LOCAL_CODEGEN_BUDGET_SECONDS: int = 85  # Caps local LLM codegen so build+verify always finishes under ~3-4 min
 
     # Autonomous Workspace & Sandbox Execution
     WORKSPACES_DIR: str = _REPO_ROOT_WORKSPACES
@@ -99,7 +102,7 @@ class Settings(BaseSettings):
     SANDBOX_INSTALL_TIMEOUT_SECONDS: int = 180
     SANDBOX_BUILD_TIMEOUT_SECONDS: int = 120
     MAX_REPAIR_ITERATIONS: int = 3
-    RUN_LIVE_BUILD_VALIDATION: bool = False  # Overridden per-request or true in workspace build endpoints
+    RUN_LIVE_BUILD_VALIDATION: bool = True  # Automatically runs build/syntax/runtime validation before completion
 
     # Google OAuth
     GOOGLE_CLIENT_ID: Optional[str] = None

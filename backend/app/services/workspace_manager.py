@@ -242,32 +242,35 @@ class WorkspaceManager:
 
         def _run_git(args: List[str]) -> subprocess.CompletedProcess:
             return subprocess.run(
-                [git_bin] + args,
+                [git_bin, "-c", "commit.gpgsign=false"] + args,
                 cwd=str(root),
                 capture_output=True,
                 text=True,
-                timeout=15,
+                timeout=30,
                 check=False,
             )
 
-        if not (root / ".git").exists():
-            _run_git(["init"])
-            _run_git(["config", "user.name", "FORMA Agent"])
-            _run_git(["config", "user.email", "agent@forma.local"])
+        try:
+            if not (root / ".git").exists():
+                _run_git(["init"])
+                _run_git(["config", "user.name", "FORMA Agent"])
+                _run_git(["config", "user.email", "agent@forma.local"])
 
-        _run_git(["add", "-A"])
-        status_proc = _run_git(["status", "--porcelain"])
-        if not status_proc.stdout.strip():
+            _run_git(["add", "-A"])
+            status_proc = _run_git(["status", "--porcelain"])
+            if not status_proc.stdout.strip():
+                rev = _run_git(["rev-parse", "--short", "HEAD"])
+                return {"created": False, "commit": rev.stdout.strip(), "reason": "no_changes"}
+
+            commit_proc = _run_git(["commit", "-m", message[:120]])
             rev = _run_git(["rev-parse", "--short", "HEAD"])
-            return {"created": False, "commit": rev.stdout.strip(), "reason": "no_changes"}
-
-        commit_proc = _run_git(["commit", "-m", message[:120]])
-        rev = _run_git(["rev-parse", "--short", "HEAD"])
-        return {
-            "created": commit_proc.returncode == 0,
-            "commit": rev.stdout.strip(),
-            "message": message,
-        }
+            return {
+                "created": commit_proc.returncode == 0,
+                "commit": rev.stdout.strip(),
+                "message": message,
+            }
+        except subprocess.TimeoutExpired:
+            return {"created": False, "reason": "git_timeout"}
 
 
 workspace_manager = WorkspaceManager()

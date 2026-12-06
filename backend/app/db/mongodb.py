@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -45,14 +46,31 @@ class InMemoryAsyncCursor:
         self._docs = list(docs)
         self._index = 0
 
+    @staticmethod
+    def _sort_comparable(val: Any) -> tuple:
+        if val is None or val == "":
+            return (0, 0.0, "")
+        if isinstance(val, datetime):
+            dt = val if val.tzinfo is not None else val.replace(tzinfo=timezone.utc)
+            return (1, dt.timestamp(), "")
+        if isinstance(val, (int, float)):
+            return (1, float(val), "")
+        s = str(val)
+        try:
+            parsed = datetime.fromisoformat(s.replace("Z", "+00:00"))
+            dt = parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+            return (1, dt.timestamp(), s)
+        except Exception:
+            return (2, 0.0, s)
+
     def sort(self, key_or_list: Any, direction: int = 1):
         if isinstance(key_or_list, str):
             reverse = direction == -1
-            self._docs.sort(key=lambda d: d.get(key_or_list) or "", reverse=reverse)
+            self._docs.sort(key=lambda d: self._sort_comparable(d.get(key_or_list)), reverse=reverse)
         elif isinstance(key_or_list, list) and len(key_or_list) > 0:
             k, d = key_or_list[0]
             reverse = d == -1
-            self._docs.sort(key=lambda item: item.get(k) or "", reverse=reverse)
+            self._docs.sort(key=lambda item: self._sort_comparable(item.get(k)), reverse=reverse)
         return self
 
     def limit(self, n: int):
@@ -444,24 +462,72 @@ class MongoDBManager:
 
     async def connect(self):
         """Initializes connection to MongoDB Atlas / server with explicit TLS & resilient fallback."""
+        uri = (settings.MONGODB_URI or "").strip()
+        uri_lower = uri.lower()
+        is_placeholder = (
+            not uri
+            or "<username>" in uri_lower
+            or "<password>" in uri_lower
+            or "<cluster>" in uri_lower
+        )
+        is_remote_or_srv = (
+            "mongodb+srv://" in uri_lower
+            or ("localhost" not in uri_lower and "127.0.0.1" not in uri_lower)
+        )
+        is_tls = "mongodb+srv://" in uri_lower or "tls=true" in uri_lower or "ssl=true" in uri_lower
+
+        server_sel_ms = (
+            int(getattr(settings, "MONGODB_SERVER_SELECTION_TIMEOUT_MS", 15000) or 15000)
+            if is_remote_or_srv
+            else 3000
+        )
+        connect_ms = (
+            int(getattr(settings, "MONGODB_CONNECT_TIMEOUT_MS", 10000) or 10000)
+            if is_remote_or_srv
+            else 3000
+        )
+        # Ensure serverSelectionTimeoutMS >= connectTimeoutMS so initial Atlas SRV + 3-shard TLS handshake never times out early
+        server_sel_ms = max(server_sel_ms, connect_ms)
+
         try:
-            uri = settings.MONGODB_URI or ""
-            uri_lower = uri.lower()
+            if is_placeholder:
+                raise ValueError("MONGODB_URI is empty or contains placeholder tokens")
+
             client_kwargs: Dict[str, Any] = {
-                "serverSelectionTimeoutMS": 3000,
-                "connectTimeoutMS": 5000,
-                "socketTimeoutMS": 10000,
+                "serverSelectionTimeoutMS": server_sel_ms,
+                "connectTimeoutMS": connect_ms,
+                "socketTimeoutMS": 20000,
                 "maxIdleTimeMS": 45000,
                 "retryWrites": True,
                 "retryReads": True,
             }
-            if "mongodb+srv://" in uri_lower or "tls=true" in uri_lower or "ssl=true" in uri_lower:
+            if is_tls:
                 client_kwargs["tls"] = True
                 client_kwargs["tlsCAFile"] = certifi.where()
 
-            self.client = motor.motor_asyncio.AsyncIOMotorClient(uri, **client_kwargs)
-            # Test connectivity
-            await self.client.admin.command("ping")
+            max_attempts = 2 if is_remote_or_srv else 1
+            last_exc: Optional[Exception] = None
+            for attempt in range(max_attempts):
+                try:
+                    self.client = motor.motor_asyncio.AsyncIOMotorClient(uri, **client_kwargs)
+                    await self.client.admin.command("ping")
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    if self.client is not None:
+                        try:
+                            self.client.close()
+                        except Exception:
+                            pass
+                        self.client = None
+                    if attempt + 1 < max_attempts and _is_connection_or_tls_error(exc):
+                        await asyncio.sleep(1.0)
+                        continue
+                    raise
+            if last_exc is not None:
+                raise last_exc
+
             self.db = self.client[settings.MONGODB_DATABASE]
             self.is_connected = True
             self._use_fallback = False
@@ -469,9 +535,13 @@ class MongoDBManager:
             await self.init_indexes()
             await self.seed_demo_user()
         except Exception as exc:
+            atlas_hint = ""
+            if is_remote_or_srv and _is_connection_or_tls_error(exc):
+                atlas_hint = " (If deploying on Render/cloud, verify Atlas Network Access allows 0.0.0.0/0 and cluster is not paused.)"
             logger.warning(
-                "Could not connect to live MongoDB. Using resilient memory-backed store for sessions/users: %s",
+                "Could not connect to live MongoDB. Using resilient memory-backed store for sessions/users: %s%s",
                 exc,
+                atlas_hint,
             )
             self.is_connected = False
             self._use_fallback = True

@@ -78,10 +78,99 @@ def _repair_missing_react_hook_imports(code: str, missing_hooks: List[str]) -> s
         return code[: m.start()] + replacement + code[m.end() :]
     return f"import React, {{ {hooks_list} }} from 'react';\n" + code
 
+_NODE_BUILTINS = {
+    "fs", "path", "crypto", "http", "https", "url", "os", "util", "stream", "events", "assert", "test", "net", "child_process",
+}
+
 IMPORT_STMT_RE = re.compile(
     r"""^\s*import\s+([\s\S]*?)\s+from\s+['"]([^'"]+)['"]|^\s*import\s+['"]([^'"]+)['"]""",
     re.MULTILINE,
 )
+REQUIRE_STMT_RE = re.compile(r"""\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)""")
+
+_SCHEMA_FIND_FULL_RE = re.compile(
+    r"""\(\s*(?:store\.)?schemas\s*\|\|\s*\[\]\s*\)\s*\.\s*find\(\s*(?:\(\s*[A-Za-z_$][\w$]*\s*\)|[A-Za-z_$][\w$]*)\s*=>\s*[A-Za-z_$][\w$]*\??\.key\s*===?\s*([A-Za-z0-9_$.'"]+)\s*\)\s*(?:\|\|\s*(?:store\.)?schemas\?\.\[0\])?"""
+)
+_SCHEMA_ARR_METHOD_RE = re.compile(
+    r"""\(\s*(?:store\.)?schemas\s*\|\|\s*\[\]\s*\)\s*\.\s*(find|filter|map|some|every|forEach|reduce)\s*\("""
+)
+_SCHEMA_DIRECT_METHOD_RE = re.compile(
+    r"""(?<![A-Za-z0-9_$.])(store\.schemas)\??\.\s*(find|filter|map|some|every|forEach|reduce)\s*\("""
+)
+_SCHEMA_INDEX0_RE = re.compile(r"""(?<![A-Za-z0-9_$.])store\.schemas\??\.\[0\]""")
+
+
+def sanitize_runtime_contracts(code: str) -> Tuple[str, List[str]]:
+    """
+    Repairs common AI runtime contract mismatches in frontend JSX modules,
+    especially treating object-map `store.schemas` as an Array via `.find()` or `[0]`.
+    `Object.values(objOrArr || {})` works identically for both dictionary maps and arrays.
+    """
+    if not code or ("schemas" not in code and "records" not in code and "stats" not in code):
+        return code, []
+    notes: List[str] = []
+    updated = code
+
+    def _repl_find(match: re.Match) -> str:
+        key_expr = match.group(1).strip()
+        notes.append(f"Normalized store.schemas lookup for {key_expr}")
+        return (
+            f"(store?.getSchema?.({key_expr}) || store?.schemas?.[{key_expr}] "
+            f"|| Object.values(store?.schemas || {{}}).find((s) => s?.key === {key_expr}) "
+            f"|| Object.values(store?.schemas || {{}})[0])"
+        )
+
+    updated = _SCHEMA_FIND_FULL_RE.sub(_repl_find, updated)
+    if _SCHEMA_ARR_METHOD_RE.search(updated):
+        updated = _SCHEMA_ARR_METHOD_RE.sub(
+            r"Object.values(store?.schemas || {}).\1(",
+            updated,
+        )
+        notes.append("Converted (store.schemas || []).<method>() to Object.values(store?.schemas || {})")
+    if _SCHEMA_DIRECT_METHOD_RE.search(updated):
+        updated = _SCHEMA_DIRECT_METHOD_RE.sub(
+            r"Object.values(store?.schemas || {}).\2(",
+            updated,
+        )
+        notes.append("Converted store.schemas.<method>() to Object.values(store?.schemas || {})")
+    if _SCHEMA_INDEX0_RE.search(updated):
+        updated = _SCHEMA_INDEX0_RE.sub(
+            "Object.values(store?.schemas || {})[0]",
+            updated,
+        )
+        notes.append("Converted store.schemas?.[0] to Object.values(store?.schemas || {})[0]")
+
+    # Harden bare `store.getSchema` / `store.schemas` / `store.records` against undefined `store` prop
+    if "store" in updated:
+        updated = re.sub(
+            r"(export\s+default\s+function\s+[A-Za-z0-9_$]+\s*)\(\s*\)",
+            r"\1({ store = {} })",
+            updated,
+        )
+        updated = re.sub(
+            r"(export\s+default\s+function\s+[A-Za-z0-9_$]+\s*)\(\s*props\s*\)",
+            r"\1(props = {})",
+            updated,
+        )
+        updated = re.sub(r"=\s*store\s*;", "= store || {};", updated)
+    updated = re.sub(r"\bstore\.getSchema\b", "store?.getSchema", updated)
+    updated = re.sub(r"\bstore\.schemas\?\.", "store?.schemas?.", updated)
+    updated = re.sub(r"\bstore\.schemas\.", "store?.schemas?.", updated)
+    updated = re.sub(r"\bstore\.records\?\.", "store?.records?.", updated)
+    updated = re.sub(r"\bstore\.records\.", "store?.records?.", updated)
+    updated = re.sub(r"\bstore\.hasPermission\?\.", "store?.hasPermission?.", updated)
+    updated = re.sub(r"\bstore\.hasPermission\(", "store?.hasPermission?.(", updated)
+    updated = re.sub(r"\bstore\.palette\b", "store?.palette", updated)
+    updated = re.sub(r"\b(store\??\.records\??\.[A-Za-z0-9_$]+)\[0\]\.", r"\1?.[0]?.", updated)
+    updated = re.sub(r"\b(store\??\.records\[[^\]]+\])\[0\]\.", r"\1?.[0]?.", updated)
+    if ".stats" in updated:
+        updated = re.sub(
+            r"(?<!\?\?\s)\bstore\??\.stats\??\.([A-Za-z0-9_$]+)\b",
+            r"(store?.records?.\1?.length ?? store?.stats?.\1 ?? 0)",
+            updated,
+        )
+        notes.append("Normalized store.stats lookup against store.records lengths")
+    return updated, notes
 
 
 def _resolve_relative_path(base_file: str, rel_import: str) -> str:
@@ -273,6 +362,169 @@ def _check_empty_critical_file(path: str, text: str) -> bool:
     return is_critical and not (text or "").strip()
 
 
+_HEROICON_OR_FOREIGN_PREFIX_RE = re.compile(
+    r"^(?:HiOutline|HiSolid|Hi|FaReg|Fa|MdOutline|Md|AiOutline|AiFill|Ai|Bs|Bi|Ri|Io5|Io|Fi|Tb|Gi|Cg)[A-Z]"
+)
+
+_ICON_ALIAS_MAP: Dict[str, str] = {
+    "HiOutlineUserGroup": "Users",
+    "HiUserGroup": "Users",
+    "FaUsers": "Users",
+    "MdGroup": "Users",
+    "HiOutlineUser": "User",
+    "HiUser": "User",
+    "FaUser": "User",
+    "HiOutlineBuildingOffice": "Building2",
+    "HiOutlineBuildingOffice2": "Building2",
+    "HiBuildingOffice": "Building2",
+    "HiOfficeBuilding": "Building2",
+    "HiOutlineChartBar": "BarChart3",
+    "HiChartBar": "BarChart3",
+    "FaChartBar": "BarChart3",
+    "HiSearch": "Search",
+    "HiOutlineSearch": "Search",
+    "FaSearch": "Search",
+    "FiSearch": "Search",
+    "HiPlus": "Plus",
+    "HiOutlinePlus": "Plus",
+    "FaPlus": "Plus",
+    "HiPencil": "Edit2",
+    "HiOutlinePencil": "Edit2",
+    "FaEdit": "Edit2",
+    "HiTrash": "Trash2",
+    "HiOutlineTrash": "Trash2",
+    "FaTrash": "Trash2",
+    "HiCalendar": "Calendar",
+    "HiOutlineCalendar": "Calendar",
+    "FaCalendar": "Calendar",
+    "HiCreditCard": "CreditCard",
+    "HiOutlineCreditCard": "CreditCard",
+    "HiCog": "Settings",
+    "HiOutlineCog": "Settings",
+    "FaCog": "Settings",
+    "HiCheckCircle": "CheckCircle2",
+    "HiOutlineCheckCircle": "CheckCircle2",
+    "HiExclamationCircle": "AlertCircle",
+    "HiOutlineExclamationCircle": "AlertCircle",
+    "HiClock": "Clock",
+    "HiOutlineClock": "Clock",
+    "HiDownload": "Download",
+    "HiOutlineDownload": "Download",
+    "HiBookOpen": "BookOpen",
+    "HiOutlineBookOpen": "BookOpen",
+    "HiDocumentText": "FileText",
+    "HiOutlineDocumentText": "FileText",
+    "HiAcademicCap": "GraduationCap",
+    "HiOutlineAcademicCap": "GraduationCap",
+    "HiCash": "Banknote",
+    "HiOutlineCash": "Banknote",
+    "HiCurrencyDollar": "DollarSign",
+    "HiOutlineCurrencyDollar": "DollarSign",
+    "HiFilter": "Filter",
+    "HiOutlineFilter": "Filter",
+    "HiRefresh": "RefreshCw",
+    "HiOutlineRefresh": "RefreshCw",
+    "HiEye": "Eye",
+    "HiOutlineEye": "Eye",
+    "HiBell": "Bell",
+    "HiOutlineBell": "Bell",
+    "HiHome": "Home",
+    "HiOutlineHome": "Home",
+    "HiShieldCheck": "ShieldCheck",
+    "HiOutlineShieldCheck": "ShieldCheck",
+    "HiX": "X",
+    "HiOutlineX": "X",
+    "HiCheck": "Check",
+    "HiOutlineCheck": "Check",
+}
+
+
+def _map_foreign_icon_to_lucide(icon_name: str) -> str:
+    if icon_name in _ICON_ALIAS_MAP:
+        return _ICON_ALIAS_MAP[icon_name]
+    low = icon_name.lower()
+    for kw, target in (
+        ("usergroup", "Users"),
+        ("users", "Users"),
+        ("group", "Users"),
+        ("user", "User"),
+        ("search", "Search"),
+        ("building", "Building2"),
+        ("office", "Building2"),
+        ("chart", "BarChart3"),
+        ("bar", "BarChart3"),
+        ("trend", "TrendingUp"),
+        ("calendar", "Calendar"),
+        ("clock", "Clock"),
+        ("creditcard", "CreditCard"),
+        ("currency", "DollarSign"),
+        ("dollar", "DollarSign"),
+        ("cash", "Banknote"),
+        ("money", "Banknote"),
+        ("plus", "Plus"),
+        ("add", "Plus"),
+        ("trash", "Trash2"),
+        ("delete", "Trash2"),
+        ("pencil", "Edit2"),
+        ("edit", "Edit2"),
+        ("book", "BookOpen"),
+        ("document", "FileText"),
+        ("file", "FileText"),
+        ("cog", "Settings"),
+        ("setting", "Settings"),
+        ("filter", "Filter"),
+        ("download", "Download"),
+        ("refresh", "RefreshCw"),
+        ("shield", "ShieldCheck"),
+        ("bell", "Bell"),
+        ("mail", "Mail"),
+        ("lock", "Lock"),
+        ("home", "Home"),
+        ("eye", "Eye"),
+        ("check", "CheckCircle2"),
+        ("alert", "AlertCircle"),
+        ("warning", "AlertCircle"),
+        ("academic", "GraduationCap"),
+        ("graduation", "GraduationCap"),
+    ):
+        if kw in low:
+            return target
+    return "Layers"
+
+
+def _repair_invalid_lucide_icons(text: str) -> tuple[str, List[str]]:
+    """Detects Heroicons/FontAwesome/Material names imported from lucide-react and maps them to valid Lucide icons."""
+    warnings: List[str] = []
+    replacements: Dict[str, str] = {}
+    lucide_import_re = re.compile(r"""import\s*\{([^}]+)\}\s*from\s*['"]lucide-react['"]\s*;?""")
+
+    def _clean_import(match: re.Match) -> str:
+        raw_items = [p.strip() for p in match.group(1).split(",") if p.strip()]
+        seen: List[str] = []
+        for item in raw_items:
+            parts = [s.strip() for s in re.split(r"\s+as\s+", item)]
+            orig = parts[0]
+            alias = parts[1] if len(parts) > 1 else None
+            if _HEROICON_OR_FOREIGN_PREFIX_RE.match(orig):
+                mapped = _map_foreign_icon_to_lucide(orig)
+                warnings.append(f"Auto-mapped non-Lucide icon '{orig}' -> '{mapped}' in lucide-react import")
+                if alias:
+                    entry = f"{mapped} as {alias}"
+                else:
+                    replacements[orig] = mapped
+                    entry = mapped
+            else:
+                entry = item
+            if entry not in seen:
+                seen.append(entry)
+        return f"import {{ {', '.join(seen)} }} from 'lucide-react';"
+
+    updated = lucide_import_re.sub(_clean_import, text)
+    for bad_name, good_name in replacements.items():
+        updated = re.sub(rf"\b{re.escape(bad_name)}\b", good_name, updated)
+    return updated, warnings
+
+
 def validate_project_files(
     files: Dict[str, str],
     plan: Optional[Dict[str, Any]] = None,
@@ -293,6 +545,14 @@ def validate_project_files(
         text = strip_code_fences(content) if not path.endswith(".md") else content
         if path.endswith(".jsx") and "import React" not in text and "react" not in text[:160].lower():
             text = "import React from 'react';\n" + text
+        if path.endswith((".jsx", ".tsx", ".js")):
+            text, icon_warnings = _repair_invalid_lucide_icons(text)
+            if icon_warnings:
+                warnings.extend(f"{path}: {w}" for w in icon_warnings)
+            if path.startswith("src/"):
+                text, contract_notes = sanitize_runtime_contracts(text)
+                if contract_notes:
+                    warnings.extend(f"{path}: {n}" for n in contract_notes)
         if _check_empty_critical_file(path, text):
             errors.append({"file": path, "error": f"Level 1 Structural Error: critical file '{path}' is empty"})
         cleaned_files[path] = text
@@ -314,12 +574,14 @@ def validate_project_files(
         errors.append({"file": "package.json", "error": "Missing package.json"})
 
     backend_declared_deps: Set[str] = set()
+    backend_is_esm = False
     if "backend/package.json" in cleaned_files:
         try:
             bpkg = json.loads(cleaned_files["backend/package.json"])
             if not isinstance(bpkg, dict):
                 errors.append({"file": "backend/package.json", "error": "backend/package.json must be a JSON object"})
             else:
+                backend_is_esm = str(bpkg.get("type", "")).lower() == "module"
                 backend_declared_deps.update((bpkg.get("dependencies") or {}).keys())
                 backend_declared_deps.update((bpkg.get("devDependencies") or {}).keys())
         except json.JSONDecodeError as exc:
@@ -372,6 +634,46 @@ def validate_project_files(
                     "file": path,
                     "error": f"Uses React hook '{hook}' without importing it from 'react'",
                 })
+            if re.search(r"(?:store\.schemas|\(\s*schemas\s*\|\|\s*\[\]\s*\))\??\s*\.\s*(?:find|filter|map|some|every|forEach|reduce)\s*\(", text):
+                errors.append({
+                    "file": path,
+                    "error": "store.schemas is an object dictionary keyed by entity, not an array; use store.getSchema?.(entityKey) or store.schemas?.[entityKey] or Object.values(store.schemas || {}).",
+                })
+
+        if path.startswith("backend/") and backend_is_esm:
+            stripped_js = _strip_js_comments_and_strings(text)
+            if REQUIRE_STMT_RE.search(text) or re.search(r"\bmodule\.exports\b", stripped_js) or re.search(r"\bexports\.[A-Za-z_]", stripped_js):
+                errors.append({
+                    "file": path,
+                    "error": f"{path}: backend/package.json configures \"type\": \"module\" (ESM); CommonJS require()/module.exports is invalid — use ES import/export syntax.",
+                })
+            if path.startswith("backend/tests/") and re.search(r"\bt\.request\s*\(", stripped_js):
+                errors.append({
+                    "file": path,
+                    "error": f"{path}: node:test TestContext has no `t.request()` helper; call `app.listen(0)` and `fetch(...)` instead.",
+                })
+
+        for req_m in REQUIRE_STMT_RE.finditer(text):
+            req_imp = req_m.group(1) or ""
+            if not req_imp:
+                continue
+            if req_imp.startswith("."):
+                resolved = _resolve_relative_path(path, req_imp)
+                target = _find_matching_file(cleaned_files, resolved)
+                if not target:
+                    errors.append({
+                        "file": path,
+                        "error": f"Unresolved relative require '{req_imp}' (resolved to '{resolved}')",
+                    })
+            else:
+                pkg_root = req_imp.split("/")[0] if not req_imp.startswith("@") else "/".join(req_imp.split("/")[:2])
+                if path.startswith("backend/"):
+                    if not req_imp.startswith("node:") and pkg_root not in _NODE_BUILTINS:
+                        if backend_declared_deps and pkg_root not in backend_declared_deps:
+                            errors.append({
+                                "file": path,
+                                "error": f"Backend file requires '{pkg_root}' missing from backend/package.json",
+                            })
 
         seen_import_bindings: Set[str] = set()
         for m in IMPORT_STMT_RE.finditer(text):
@@ -415,8 +717,7 @@ def validate_project_files(
             else:
                 pkg_root = imp.split("/")[0] if not imp.startswith("@") else "/".join(imp.split("/")[:2])
                 if path.startswith("backend/"):
-                    node_builtins = {"fs", "path", "crypto", "http", "https", "url", "os", "util", "stream", "events", "assert", "test"}
-                    if not imp.startswith("node:") and pkg_root not in node_builtins:
+                    if not imp.startswith("node:") and pkg_root not in _NODE_BUILTINS:
                         if backend_declared_deps and pkg_root not in backend_declared_deps:
                             errors.append({
                                 "file": path,
@@ -481,6 +782,7 @@ async def repair_project_files_async(
     files: Dict[str, str],
     validation_result: Dict[str, Any],
     provider: Optional[BaseAIProvider] = None,
+    allow_llm: bool = True,
 ) -> Tuple[Dict[str, str], List[str]]:
     """
     Attempts targeted automatic repair on files with broken imports, missing exports, or syntax errors.
@@ -499,13 +801,14 @@ async def repair_project_files_async(
                 repaired[path] = _repair_missing_react_hook_imports(content, missing_hooks)
                 repair_notes.append(f"Added React hook import(s) ({', '.join(missing_hooks)}) to {path}")
 
-    # Re-evaluate remaining errors after deterministic hook repair
+    # Re-evaluate remaining errors after deterministic hook & contract repair
     remaining_check = validate_project_files(repaired)
+    repaired = remaining_check["files"]
     errors = remaining_check.get("errors") or []
     if not errors:
-        return remaining_check["files"], repair_notes
+        return repaired, repair_notes
 
-    if provider and provider.is_llm:
+    if allow_llm and provider and provider.is_llm:
         by_file: Dict[str, List[str]] = {}
         for err in errors:
             by_file.setdefault(err["file"], []).append(err["error"])

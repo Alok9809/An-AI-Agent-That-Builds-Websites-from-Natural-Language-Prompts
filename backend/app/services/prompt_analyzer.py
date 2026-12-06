@@ -33,31 +33,13 @@ from app.services.ai_provider import BaseAIProvider, get_ai_provider, strip_code
 
 logger = logging.getLogger("forma.prompt_analyzer")
 
-REQUIREMENT_ANALYZER_SYSTEM_PROMPT = """You are a Principal Software Architect inside FORMA.
-Return ONE compact valid JSON object conforming to ProjectSpecification schema with keys:
-project_name, brand_name, slug, tagline, description, project_objective, application_category,
-frontend_stack ("react-vite" or "html-js"),
-backend_stack ("node-express" or "fastapi" or "none"),
-database_type ("mongodb" or "postgresql" or "mysql" or "sqlite" or "none"),
-ui_preferences ({
-  layout_style: MUST BE EXACTLY ONE OF "sidebar_workspace" | "topbar_storefront" | "hybrid_portal" | "editorial_showcase",
-  theme_mode: MUST BE ONE OF "dark" | "light",
-  density: MUST BE ONE OF "compact" | "balanced" | "spacious"
-}),
-color_palette ({primary, secondary, accent, background, surface, card, text, border}),
-roles ([{name, description, permissions, default_route}]),
-pages ([{name, route, purpose, roles_allowed, entities_used, interactive_actions}]),
-entities ([{name, plural_name, fields:[{name, type, required}], sample_records:[{...}]}]),
-domain_workflows ([string]), integrations ([string]), auth_requirements ({enabled, roles}).
-
-Strict layout_style rules:
-- Use "sidebar_workspace" for dashboards, SaaS apps, CRMs, ERPs, management systems, and admin workspaces.
-- Use "topbar_storefront" for ecommerce stores, shops, marketplaces, and food delivery storefronts.
-- Use "hybrid_portal" for multi-role customer portals, community platforms, and social networks.
-- Use "editorial_showcase" for portfolios, landing pages, blogs, and agency showcases.
-- NEVER output "modern", "minimal", "clean", "dashboard", or "ecommerce" as layout_style.
-
-Choose cohesive, domain-tailored colors (avoid repeating generic blue). Return ONLY raw JSON."""
+REQUIREMENT_ANALYZER_SYSTEM_PROMPT = """Return ONE minified single-line JSON object (no whitespace/newlines) for ProjectSpecification schema:
+{"brand_name":"...","application_category":"...","backend_stack":"node-express","database_type":"mongodb","ui_preferences":{"layout_style":"sidebar_workspace","theme_mode":"dark","density":"balanced"},"color_palette":{"primary":"#...","secondary":"#...","accent":"#...","background":"#...","surface":"#...","card":"#...","text":"#...","border":"#..."},"roles":[{"name":"Admin","permissions":["create","read","update","delete","export","manage_roles"],"default_route":"/dashboard"}],"pages":[{"name":"...","route":"/...", "purpose":"3-6 words","entities_used":["Record"]}],"entities":[{"name":"Record","fields":["title","email","status"]}],"auth_requirements":{"enabled":true,"roles":["Admin"]}}
+Rules:
+- layout_style MUST be "sidebar_workspace", "topbar_storefront", "hybrid_portal", or "editorial_showcase" (NEVER output "modern", "minimal", "clean", "dashboard", or "ecommerce").
+- Consolidate ALL modules into AT MOST 4 cohesive workspace pages (e.g. "Dashboard", "Students & Courses", "Attendance & Timetable", "Fees & Exams") and 3-4 core entities with 3-5 field names each as string arrays.
+- Omit project_name, slug, tagline, description, sample_records, api_requirements, and database_requirements (all auto-derived).
+- NEVER use Bootstrap hexes (#0056b3,#007bff,#343a40,#495057,#555960,#6c757d,#3867ff). Return ONLY single-line JSON."""
 
 HTML_MODIFY_SYSTEM_PROMPT = """You are a Senior Frontend Engineer modifying an existing standalone HTML5 + Tailwind CSS + Vanilla JS application.
 Understand the existing HTML structure, preserve all working navigation, styles, and scripts, and apply ONLY the user's requested modification.
@@ -582,7 +564,17 @@ def _reconcile_requested_stack(spec_dict: Dict[str, Any], prompt: str) -> Dict[s
         spec_dict["backend_stack"] = "fastapi"
         spec_dict["backend_framework"] = "FastAPI (Python 3.12)"
         spec_dict["needs_backend_scaffolding"] = True
-    elif not detected["needs_backend_scaffolding"] and spec_dict.get("backend_stack") == "none":
+    elif detected["needs_backend_scaffolding"] and spec_dict.get("backend_stack") in {"node-express", "fastapi"}:
+        spec_dict["needs_backend_scaffolding"] = True
+        if not spec_dict.get("backend_framework"):
+            spec_dict["backend_framework"] = (
+                "Node.js + Express.js" if spec_dict["backend_stack"] == "node-express" else "FastAPI (Python 3.12)"
+            )
+    elif not detected["needs_backend_scaffolding"] and (
+        spec_dict.get("backend_stack") == "none" or not spec_dict.get("needs_backend_scaffolding", True)
+    ):
+        spec_dict["backend_stack"] = "none"
+        spec_dict["database_type"] = "none"
         spec_dict["needs_backend_scaffolding"] = False
         spec_dict["backend_framework"] = "None (Client-side only)"
     elif not detected["needs_backend_scaffolding"] and not spec_dict.get("api_requirements"):
@@ -625,17 +617,28 @@ def _normalize_llm_spec_payload(raw: Dict[str, Any], prompt: str) -> Dict[str, A
     data["project_objective"] = str(data.get("project_objective") or data["description"][:240])
     data["application_category"] = str(data.get("application_category") or "Web Application")
 
-    # Ensure rich domain-tailored palette instead of repeating default blue #3867FF
+    # Ensure rich domain-tailored palette instead of repeating generic blue (#3867FF) or dated Bootstrap colors (#0056B3/#343A40)
     derived_palette = _extract_color_preferences(prompt).model_dump()
     raw_pal = data.get("color_palette")
     p_low = (prompt or "").lower()
     explicit_blue = any(tok in p_low for tok in ("blue", "cobalt", "navy", "sapphire"))
-    if not isinstance(raw_pal, dict) or not raw_pal.get("primary") or (
-        str(raw_pal.get("primary", "")).upper() == "#3867FF" and not explicit_blue
+    generic_or_bootstrap_primary = {"#3867FF", "#0056B3", "#007BFF", "#2563EB", "#3B82F6", "#0D6EFD"}
+    bootstrap_neutrals = {"#343A40", "#495057", "#555960", "#6C757D", "#212529", "#ADB5BD"}
+    raw_primary = str(raw_pal.get("primary", "")).strip().upper() if isinstance(raw_pal, dict) else ""
+    raw_bg = str(raw_pal.get("background", "")).strip().upper() if isinstance(raw_pal, dict) else ""
+    if (
+        not isinstance(raw_pal, dict)
+        or not raw_primary
+        or (raw_primary in generic_or_bootstrap_primary and not explicit_blue)
+        or raw_bg in bootstrap_neutrals
     ):
         data["color_palette"] = derived_palette
     else:
-        data["color_palette"] = {**derived_palette, **raw_pal}
+        merged_pal = {**derived_palette, **{k: v for k, v in raw_pal.items() if isinstance(v, str) and v.strip()}}
+        for slot in ("background", "surface", "card", "border", "text", "secondary", "accent"):
+            if str(merged_pal.get(slot, "")).strip().upper() in bootstrap_neutrals | generic_or_bootstrap_primary and not explicit_blue:
+                merged_pal[slot] = derived_palette[slot]
+        data["color_palette"] = merged_pal
 
 LAYOUT_STYLE_ALIASES: Dict[str, str] = {
     "sidebar_workspace": "sidebar_workspace",
@@ -845,17 +848,28 @@ def _normalize_llm_spec_payload(
     data["project_objective"] = str(data.get("project_objective") or data["description"][:240])
     data["application_category"] = str(data.get("application_category") or "Web Application")
 
-    # Ensure rich domain-tailored palette instead of repeating default blue #3867FF
+    # Ensure rich domain-tailored palette instead of repeating generic blue (#3867FF) or dated Bootstrap colors (#0056B3/#343A40)
     derived_palette = _extract_color_preferences(prompt).model_dump()
     raw_pal = data.get("color_palette")
     p_low = (prompt or "").lower()
     explicit_blue = any(tok in p_low for tok in ("blue", "cobalt", "navy", "sapphire"))
-    if not isinstance(raw_pal, dict) or not raw_pal.get("primary") or (
-        str(raw_pal.get("primary", "")).upper() == "#3867FF" and not explicit_blue
+    generic_or_bootstrap_primary = {"#3867FF", "#0056B3", "#007BFF", "#2563EB", "#3B82F6", "#0D6EFD"}
+    bootstrap_neutrals = {"#343A40", "#495057", "#555960", "#6C757D", "#212529", "#ADB5BD"}
+    raw_primary = str(raw_pal.get("primary", "")).strip().upper() if isinstance(raw_pal, dict) else ""
+    raw_bg = str(raw_pal.get("background", "")).strip().upper() if isinstance(raw_pal, dict) else ""
+    if (
+        not isinstance(raw_pal, dict)
+        or not raw_primary
+        or (raw_primary in generic_or_bootstrap_primary and not explicit_blue)
+        or raw_bg in bootstrap_neutrals
     ):
         data["color_palette"] = derived_palette
     else:
-        data["color_palette"] = {**derived_palette, **raw_pal}
+        merged_pal = {**derived_palette, **{k: v for k, v in raw_pal.items() if isinstance(v, str) and v.strip()}}
+        for slot in ("background", "surface", "card", "border", "text", "secondary", "accent"):
+            if str(merged_pal.get(slot, "")).strip().upper() in bootstrap_neutrals | generic_or_bootstrap_primary and not explicit_blue:
+                merged_pal[slot] = derived_palette[slot]
+        data["color_palette"] = merged_pal
 
     ui_pref = data.get("ui_preferences") if isinstance(data.get("ui_preferences"), dict) else {}
     bg_hex = str((data["color_palette"] or {}).get("background", "#080B14")).upper()
@@ -909,8 +923,14 @@ def _normalize_llm_spec_payload(
         data["database_type"] = "none"
     else:
         data["database_type"] = "mongodb"
+    if data["backend_stack"] == "none":
+        data["needs_backend_scaffolding"] = False
+    elif data.get("needs_backend_scaffolding") is False:
+        # Keep scaffolding consistent whenever a concrete backend stack was selected
+        data["needs_backend_scaffolding"] = True
 
-    # Normalize roles (list[str] -> list[dict]) with real default permissions
+    # Normalize roles (list[str] -> list[dict]) and expand vague permission aliases into canonical CRUD tokens
+    canonical_crud = {"create", "read", "update", "delete", "export", "manage_roles"}
     norm_roles = []
     for idx, r in enumerate(data.get("roles") or ["Admin", "User"]):
         if isinstance(r, str):
@@ -922,8 +942,19 @@ def _normalize_llm_spec_payload(
             })
         elif isinstance(r, dict) and r.get("name"):
             role_item = dict(r)
-            if not role_item.get("permissions"):
-                role_item["permissions"] = _derive_role_permissions(role_item["name"], idx)
+            raw_perms = [str(p).strip().lower() for p in (role_item.get("permissions") or []) if str(p).strip()]
+            derived_perms = _derive_role_permissions(role_item["name"], idx)
+            if not raw_perms:
+                role_item["permissions"] = derived_perms
+            elif any(tok in raw_perms for tok in ("full_access", "all", "*", "admin", "admin_access", "super_admin")):
+                role_item["permissions"] = list(dict.fromkeys(["create", "read", "update", "delete", "export", "manage_roles", *raw_perms]))
+            elif not any(tok in canonical_crud for tok in raw_perms):
+                # Keep LLM's descriptive capabilities while ensuring canonical CRUD checks succeed
+                role_item["permissions"] = list(dict.fromkeys([*derived_perms, *raw_perms]))
+            else:
+                if "read" not in raw_perms:
+                    raw_perms.append("read")
+                role_item["permissions"] = list(dict.fromkeys(raw_perms))
             norm_roles.append(role_item)
     data["roles"] = norm_roles or [
         {"name": "Admin", "description": "Full access", "permissions": ["create", "read", "update", "delete", "export", "manage_roles"], "default_route": "/dashboard"}
@@ -976,6 +1007,25 @@ def _normalize_llm_spec_payload(
         seen_page_keys[comp_key] = len(norm_pages)
         seen_routes.add(str(pg_obj["route"]).strip().lower())
         norm_pages.append(pg_obj)
+
+    if len(norm_pages) > 8:
+        kept_pages = norm_pages[:8]
+        for extra_pg in norm_pages[8:]:
+            extra_ents = set(str(x).lower() for x in (extra_pg.get("entities_used") or []))
+            target_pg = next(
+                (
+                    kp
+                    for kp in kept_pages
+                    if extra_ents & {str(x).lower() for x in (kp.get("entities_used") or [])}
+                ),
+                kept_pages[0],
+            )
+            for field_name in ("roles_allowed", "entities_used", "interactive_actions"):
+                merged = list(dict.fromkeys((target_pg.get(field_name) or []) + (extra_pg.get(field_name) or [])))
+                if merged:
+                    target_pg[field_name] = merged
+        norm_pages = kept_pages
+
     data["pages"] = norm_pages
 
     # Normalize entities & field types
@@ -991,7 +1041,23 @@ def _normalize_llm_spec_payload(
             fixed_fields = []
             for f in ent.get("fields") or []:
                 if isinstance(f, str):
-                    fixed_fields.append({"name": f, "type": "text", "required": True})
+                    fn_low = f.strip().lower()
+                    inferred_t = "text"
+                    if "email" in fn_low:
+                        inferred_t = "email"
+                    elif any(k in fn_low for k in ("amount", "fee", "price", "cost", "salary", "total", "balance")):
+                        inferred_t = "currency"
+                    elif any(k in fn_low for k in ("date", "dob", "deadline", "time", "schedule")):
+                        inferred_t = "date"
+                    elif any(k in fn_low for k in ("status", "state", "grade", "stage")):
+                        inferred_t = "status"
+                    elif any(k in fn_low for k in ("count", "marks", "score", "credit", "qty", "age", "year")):
+                        inferred_t = "number"
+                    elif any(k in fn_low for k in ("active", "enabled", "paid", "verified")):
+                        inferred_t = "boolean"
+                    elif any(k in fn_low for k in ("note", "address", "summary", "description")):
+                        inferred_t = "textarea"
+                    fixed_fields.append({"name": f.strip(), "type": inferred_t, "required": True})
                 elif isinstance(f, dict) and f.get("name"):
                     ft = str(f.get("type", "text")).lower()
                     ft = type_aliases.get(ft, ft)
@@ -999,9 +1065,50 @@ def _normalize_llm_spec_payload(
                         ft = "text"
                     fixed_fields.append({**f, "type": ft})
             ent["fields"] = fixed_fields
+            if not ent.get("sample_records") and fixed_fields:
+                ent_slug = _slugify(ent["name"])
+                statuses = ["Active", "Pending", "Completed"]
+                synthesized_rows = []
+                for r_idx in range(1, 3):
+                    row: Dict[str, Any] = {"id": f"{ent_slug}-{r_idx}"}
+                    for f in fixed_fields[:6]:
+                        fn = f.get("name", "value")
+                        ft = f.get("type", "text")
+                        if ft == "status":
+                            row[fn] = statuses[(r_idx - 1) % len(statuses)]
+                        elif ft in {"number", "currency"}:
+                            row[fn] = r_idx * (1250 if ft == "currency" else 10)
+                        elif ft == "boolean":
+                            row[fn] = r_idx == 1
+                        elif ft == "email":
+                            row[fn] = f"record{r_idx}@{data.get('slug', 'app')}.org"
+                        elif ft == "date":
+                            row[fn] = f"2026-0{r_idx}-15"
+                        else:
+                            row[fn] = f"{ent['name']} Sample {r_idx}"
+                    synthesized_rows.append(row)
+                ent["sample_records"] = synthesized_rows
         else:
             continue
         norm_entities.append(ent)
+    if not norm_entities and data.get("backend_stack") != "none":
+        inferred_names = [
+            p.get("name")
+            for p in norm_pages
+            if str(p.get("name", "")).strip().lower() not in {"dashboard", "home", "overview", "analytics"}
+        ] or (_extract_feature_phrases(prompt)[:3] or ["Record"])
+        for raw_nm in inferred_names[:4]:
+            base_nm = _pascal_case_or_title(str(raw_nm)) if "_pascal_case_or_title" in globals() else re.sub(r"[^a-zA-Z0-9]+", " ", str(raw_nm)).strip().title()
+            base_nm = (base_nm or "Record").split()[0]
+            pl_nm = _pluralize(base_nm)
+            flds, smps = _infer_generic_fields(base_nm, pl_nm)
+            norm_entities.append({
+                "name": base_nm,
+                "plural_name": pl_nm,
+                "description": f"{pl_nm} records",
+                "fields": [f.model_dump() for f in flds],
+                "sample_records": smps,
+            })
     data["entities"] = norm_entities
 
     # Repair list/dict structural variants before strict Pydantic validation
@@ -1083,7 +1190,11 @@ async def analyze_prompt_requirements_async(
     active_provider = provider or get_ai_provider()
 
     if active_provider.is_llm:
-        max_attempts = max(2, int(getattr(settings, "AI_MAX_RETRIES", 1)) + 1)
+        max_attempts = (
+            2
+            if active_provider.provider_name == "local_llm"
+            else max(2, int(getattr(settings, "AI_MAX_RETRIES", 1)) + 1)
+        )
         base_prompt = (
             f"User Application Prompt:\n{prompt}\n\n"
             "Analyze every requirement and return ONE valid compact ProjectSpecification JSON object.\n"

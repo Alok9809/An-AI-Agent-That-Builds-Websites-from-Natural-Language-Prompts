@@ -360,6 +360,9 @@ export const BuilderPage = () => {
                 if (data.ai_mode) setAiMode(data.ai_mode)
                 if (data.missing_llm_warning !== undefined) setMissingLlmWarning(data.missing_llm_warning)
                 if (data.generation_summary) setGenerationSummary(data.generation_summary)
+                if (data.build?.ok) {
+                  setStreamTelemetry((prev) => ({ ...prev, buildStatus: 'passed', validationStatus: 'passed' }))
+                }
                 if (Array.isArray(data.tasks)) setAgentTasks(data.tasks)
                 if (data.files && Object.keys(data.files).length > 0) {
                   setProjectFiles(data.files)
@@ -584,6 +587,7 @@ export const BuilderPage = () => {
           if (edited.html) setProjectCode((prev) => ({ ...prev, html: edited.html }))
           setSaveStatus('saved')
           setIframeKey((prev) => prev + 1)
+          setStreamTelemetry((prev) => ({ ...prev, buildStatus: 'passed', validationStatus: 'passed' }))
           const extra = modifiedPaths.length > 0
             ? [{ name: `Updated files: ${modifiedPaths.slice(0, 4).join(', ')}${modifiedPaths.length > 4 ? ` (+${modifiedPaths.length - 4})` : ''}`, status: 'completed', time: 'synced' }]
             : []
@@ -601,8 +605,8 @@ export const BuilderPage = () => {
           return
         }
       } catch (err) {
-        // Fall through to stateless backend AI editor if guest/unsaved (401/404)
-        if (err?.status && err.status !== 401 && err.status !== 404) {
+        // Fall through to stateless backend AI editor if guest/unsaved (401/403/404)
+        if (err?.status && err.status !== 401 && err.status !== 403 && err.status !== 404) {
           const errMsg = err.message || 'Modification failed validation.'
           setSaveStatus('saved')
           setGenerationError(errMsg)
@@ -622,6 +626,7 @@ export const BuilderPage = () => {
         files: projectFiles,
         specification: projectSpec,
         selected_element: selectedSection ? { id: selectedSection } : null,
+        project_id: currentProjectId || undefined,
       })
       if (res?.files && Object.keys(res.files).length > 0) {
         const modifiedPaths = Array.isArray(res.modified_paths) ? res.modified_paths : []
@@ -630,6 +635,7 @@ export const BuilderPage = () => {
         if (res.html) setProjectCode((prev) => ({ ...prev, html: res.html }))
         setSaveStatus('saved')
         setIframeKey((prev) => prev + 1)
+        setStreamTelemetry((prev) => ({ ...prev, buildStatus: 'passed', validationStatus: 'passed' }))
         const extra = modifiedPaths.length > 0
           ? [{ name: `Updated files: ${modifiedPaths.slice(0, 4).join(', ')}${modifiedPaths.length > 4 ? ` (+${modifiedPaths.length - 4})` : ''}`, status: 'completed', time: 'synced' }]
           : []
@@ -1125,6 +1131,11 @@ export const BuilderPage = () => {
                         {(generationSummary.baseline_fallback_count || 0) > 0 && (
                           <span className="px-2 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-amber-300">
                             Baseline: {generationSummary.baseline_fallback_count}
+                          </span>
+                        )}
+                        {streamTelemetry.buildStatus === 'passed' && (
+                          <span className="px-2 py-0.5 rounded bg-sky-500/10 border border-sky-500/30 text-sky-300">
+                            Build Verified
                           </span>
                         )}
                       </div>
