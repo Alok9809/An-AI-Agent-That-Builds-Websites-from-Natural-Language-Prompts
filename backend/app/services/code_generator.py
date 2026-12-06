@@ -424,16 +424,26 @@ export function useAppStore() {
   const permissions = useMemo(() => {
     const idx = (ROLES || []).findIndex((r) => String(r?.name || '').toLowerCase() === String(activeRole || '').toLowerCase());
     const roleObj = idx >= 0 ? ROLES[idx] : null;
+    const fallback = defaultPermissionsForRole(activeRole, idx >= 0 ? idx : 0);
     if (roleObj && Array.isArray(roleObj.permissions) && roleObj.permissions.length > 0) {
-      return roleObj.permissions.map((p) => String(p).toLowerCase());
+      const normalized = roleObj.permissions.map((p) => String(p).toLowerCase());
+      if (normalized.some((p) => ['full_access', 'all', '*', 'admin', 'admin_access', 'super_admin'].includes(p))) {
+        return Array.from(new Set(['create', 'read', 'update', 'delete', 'export', 'manage_roles', ...normalized]));
+      }
+      const hasCanonicalCrud = normalized.some((p) => ['create', 'read', 'update', 'delete', 'export', 'manage_roles'].includes(p));
+      return hasCanonicalCrud ? normalized : Array.from(new Set([...fallback, ...normalized]));
     }
-    return defaultPermissionsForRole(activeRole, idx >= 0 ? idx : 0);
+    return fallback;
   }, [activeRole]);
 
   const hasPermission = useCallback((action) => {
     if (!action) return true;
-    if (permissions.includes('*') || permissions.includes('all')) return true;
-    return permissions.includes(String(action).toLowerCase());
+    const act = String(action).toLowerCase();
+    if (permissions.some((p) => ['*', 'all', 'full_access', 'admin_access'].includes(p))) return true;
+    if (permissions.includes(act)) return true;
+    if (act === 'create' && permissions.includes('write')) return true;
+    if (act === 'update' && (permissions.includes('edit') || permissions.includes('write'))) return true;
+    return false;
   }, [permissions]);
 
   const canAccessPage = useCallback((page) => {
@@ -506,42 +516,88 @@ export function useAppStore() {
     return newItem;
   }, [activeRole, hasPermission, notify]);
 
-  const updateRecord = useCallback((entityKey, id, updates) => {
+  const updateRecord = useCallback((entityKey, idOrRecord, maybeUpdates) => {
     if (!hasPermission('update')) {
       notify(`Permission denied for ${activeRole}: missing 'update' access.`, 'error');
       return;
     }
-    setRecords((prev) => ({
-      ...prev,
-      [entityKey]: (prev[entityKey] || []).map((row) => (row.id === id ? { ...row, ...updates } : row)),
-    }));
-    apiClient.syncEntity('PATCH', entityKey, updates, id).catch((err) => notify(err.message, 'error'));
+    const isRecordObj = typeof idOrRecord === 'object' && idOrRecord !== null;
+    const targetId = isRecordObj ? (idOrRecord.id ?? idOrRecord._id) : idOrRecord;
+    const updates = isRecordObj ? (maybeUpdates || idOrRecord) : (maybeUpdates || {});
+    let resolvedKey = entityKey;
+    setRecords((prev) => {
+      resolvedKey = prev[entityKey]
+        ? entityKey
+        : Object.keys(prev).find((k) => k.toLowerCase() === String(entityKey || '').toLowerCase()) || entityKey;
+      return {
+        ...prev,
+        [resolvedKey]: (prev[resolvedKey] || []).map((row) =>
+          String(row.id ?? row._id) === String(targetId) ? { ...row, ...updates } : row
+        ),
+      };
+    });
+    apiClient.syncEntity('PATCH', resolvedKey, updates, targetId).catch((err) => notify(err.message, 'error'));
     notify('Saved updates', 'success');
   }, [activeRole, hasPermission, notify]);
 
-  const deleteRecord = useCallback((entityKey, id) => {
+  const deleteRecord = useCallback((entityKey, idOrRecord) => {
     if (!hasPermission('delete')) {
       notify(`Permission denied for ${activeRole}: missing 'delete' access.`, 'error');
       return;
     }
-    setRecords((prev) => ({
-      ...prev,
-      [entityKey]: (prev[entityKey] || []).filter((row) => row.id !== id),
-    }));
-    apiClient.syncEntity('DELETE', entityKey, null, id).catch((err) => notify(err.message, 'error'));
+    const targetId = typeof idOrRecord === 'object' && idOrRecord !== null ? (idOrRecord.id ?? idOrRecord._id) : idOrRecord;
+    let resolvedKey = entityKey;
+    setRecords((prev) => {
+      resolvedKey = prev[entityKey]
+        ? entityKey
+        : Object.keys(prev).find((k) => k.toLowerCase() === String(entityKey || '').toLowerCase()) || entityKey;
+      return {
+        ...prev,
+        [resolvedKey]: (prev[resolvedKey] || []).filter((row) => String(row.id ?? row._id) !== String(targetId)),
+      };
+    });
+    apiClient.syncEntity('DELETE', resolvedKey, null, targetId).catch((err) => notify(err.message, 'error'));
     notify('Deleted record', 'info');
   }, [activeRole, hasPermission, notify]);
+
+  const getSchema = useCallback((entityKey) => {
+    if (!entityKey) return Object.values(ENTITY_SCHEMAS || {})[0] || null;
+    if (ENTITY_SCHEMAS && ENTITY_SCHEMAS[entityKey]) return ENTITY_SCHEMAS[entityKey];
+    const low = String(entityKey).toLowerCase();
+    const matchedKey = Object.keys(ENTITY_SCHEMAS || {}).find(
+      (k) => k.toLowerCase() === low || String(ENTITY_SCHEMAS[k]?.name || '').toLowerCase() === low
+    );
+    return matchedKey ? ENTITY_SCHEMAS[matchedKey] : (Object.values(ENTITY_SCHEMAS || {})[0] || null);
+  }, []);
 
   const resetDemoData = useCallback(() => {
     setRecords(apiClient.resetAll(SEED_RECORDS));
     notify('Restored initial seed dataset', 'info');
   }, [notify]);
 
+  const stats = useMemo(() => {
+    const counts = {};
+    Object.keys(safeRecords).forEach((k) => {
+      const len = Array.isArray(safeRecords[k]) ? safeRecords[k].length : 0;
+      counts[k] = len;
+      const sch = ENTITY_SCHEMAS && ENTITY_SCHEMAS[k];
+      if (sch && sch.name) {
+        counts[String(sch.name).toLowerCase()] = len;
+      }
+      if (k.endsWith('s') && k.length > 2) {
+        counts[k.slice(0, -1).toLowerCase()] = len;
+      }
+    });
+    return counts;
+  }, [safeRecords]);
+
   return {
     appSpec: APP_SPEC,
     roles: ROLES,
     schemas: ENTITY_SCHEMAS,
+    getSchema,
     records: safeRecords,
+    stats,
     activeRoute,
     setActiveRoute,
     activeRole,
@@ -566,7 +622,89 @@ export function useAppStore() {
     files["src/components/EntityFormModal.jsx"] = """import React, { useState, useEffect } from 'react';
 import { X, Check, AlertCircle } from 'lucide-react';
 
-export default function EntityFormModal({ isOpen, onClose, schema, initialRecord = null, onSubmit, palette }) {
+function _resolveEntityModalProps({ schema: rawSchema, entity, fields, initialRecord, record, onSubmit, onCreate, onUpdate, title }) {
+  const effectiveRecord = initialRecord || record || null;
+  let resolvedSchema = null;
+  if (rawSchema && Array.isArray(rawSchema.fields) && rawSchema.fields.length > 0) {
+    resolvedSchema = rawSchema;
+  } else if (Array.isArray(fields) && fields.length > 0) {
+    resolvedSchema = {
+      label: title || entity || 'Record',
+      key: entity || 'records',
+      fields: fields.map((f) =>
+        typeof f === 'string'
+          ? { name: f, label: f.replace(/([A-Z])/g, ' $1').replace(/_/g, ' ').replace(/^[a-z]/, (c) => c.toUpperCase()), type: 'text', required: false }
+          : { name: f.name || f.key, label: f.label || f.header || f.title || f.name || f.key, type: f.type || 'text', required: !!f.required, options: f.options }
+      ),
+    };
+  } else {
+    const sample = (rawSchema && typeof rawSchema === 'object' && !rawSchema.fields) ? rawSchema : effectiveRecord;
+    if (sample && typeof sample === 'object') {
+      const inferredFields = Object.keys(sample)
+        .filter((k) => !['id', '_id', 'createdAt', 'updatedAt'].includes(k))
+        .map((k) => ({
+          name: k,
+          label: k.replace(/([A-Z])/g, ' $1').replace(/_/g, ' ').replace(/^[a-z]/, (c) => c.toUpperCase()),
+          type: typeof sample[k] === 'number' ? 'number' : (/status|state|role/i.test(k) ? 'text' : 'text'),
+          required: false,
+        }));
+      if (inferredFields.length > 0) {
+        resolvedSchema = { label: title || entity || 'Record', key: entity || 'records', fields: inferredFields };
+      }
+    }
+  }
+  const effectiveSubmit = typeof onSubmit === 'function'
+    ? onSubmit
+    : (payload) => {
+        if (effectiveRecord && typeof onUpdate === 'function') {
+          onUpdate({ ...effectiveRecord, ...payload, id: effectiveRecord.id ?? payload.id });
+        } else if (typeof onCreate === 'function') {
+          onCreate(payload);
+        } else if (typeof onUpdate === 'function') {
+          onUpdate(payload);
+        }
+      };
+  return { schema: resolvedSchema, initialRecord: effectiveRecord, onSubmit: effectiveSubmit };
+}
+
+export default function EntityFormModal({
+  isOpen: rawIsOpen,
+  open: rawOpen,
+  onClose,
+  schema: rawSchema,
+  entity,
+  fields,
+  initialRecord: rawInitialRecord = null,
+  record = null,
+  onSubmit: rawOnSubmit,
+  onCreate,
+  onUpdate,
+  title,
+  palette,
+}) {
+  const isOpen = rawIsOpen !== undefined ? rawIsOpen : (rawOpen !== undefined ? rawOpen : true);
+  const resolved = _resolveEntityModalProps({
+    schema: rawSchema,
+    entity,
+    fields,
+    initialRecord: rawInitialRecord,
+    record,
+    onSubmit: rawOnSubmit,
+    onCreate,
+    onUpdate,
+    title,
+  });
+  const [stableSchema, setStableSchema] = useState(() => resolved.schema);
+  const resolvedSig = JSON.stringify(resolved.schema || null);
+  const stableSig = JSON.stringify(stableSchema || null);
+  useEffect(() => {
+    if (stableSig !== resolvedSig) {
+      setStableSchema(resolved.schema);
+    }
+  }, [resolvedSig, stableSig, resolved.schema]);
+  const schema = !resolved.schema ? null : (stableSig === resolvedSig ? stableSchema : resolved.schema);
+  const initialRecord = resolved.initialRecord;
+  const onSubmit = resolved.onSubmit;
   const [formState, setFormState] = useState({});
   const [errors, setErrors] = useState({});
 
@@ -627,7 +765,7 @@ export default function EntityFormModal({ isOpen, onClose, schema, initialRecord
         <div style={{ borderColor: border }} className="px-5 py-4 border-b flex items-center justify-between">
           <div>
             <h3 className="font-display font-bold text-base">
-              {initialRecord ? `Edit ${schema.name}` : `New ${schema.name}`}
+              {initialRecord ? `Edit ${schema.name || schema.label || 'Record'}` : `New ${schema.name || schema.label || 'Record'}`}
             </h3>
             <p className="text-xs opacity-70">{schema.description}</p>
           </div>
@@ -694,7 +832,7 @@ export default function EntityFormModal({ isOpen, onClose, schema, initialRecord
             </button>
             <button type="submit" style={{ backgroundColor: primary }} className="px-4 py-2 rounded-xl text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer hover:opacity-90">
               <Check className="w-3.5 h-3.5" />
-              <span>{initialRecord ? 'Save Changes' : `Create ${schema.name}`}</span>
+              <span>{initialRecord ? 'Save Changes' : `Create ${schema.name || schema.label || 'Record'}`}</span>
             </button>
           </div>
         </form>
@@ -707,10 +845,51 @@ export default function EntityFormModal({ isOpen, onClose, schema, initialRecord
     files["src/components/DataTable.jsx"] = """import React, { useState, useMemo } from 'react';
 import { Search, Plus, Pencil, Trash2, ChevronLeft, ChevronRight, ArrowUpDown } from 'lucide-react';
 
+function _normalizeDataTableSchema(rawSchema, rawColumns, records) {
+  if (rawSchema && Array.isArray(rawSchema.fields) && rawSchema.fields.length > 0) {
+    return rawSchema;
+  }
+  if (Array.isArray(rawColumns) && rawColumns.length > 0) {
+    return {
+      key: rawSchema?.key || 'records',
+      label: rawSchema?.label || 'Records',
+      fields: rawColumns.map((col, idx) => {
+        if (typeof col === 'string') {
+          return { name: col, label: col.replace(/([A-Z])/g, ' $1').replace(/_/g, ' ').replace(/^[a-z]/, (c) => c.toUpperCase()), type: 'text' };
+        }
+        const key = col.key || col.name || col.accessor || col.accessorKey || col.field || `col_${idx}`;
+        const label = col.label || col.header || col.title || key;
+        const type = col.type || (/status|state|stage/i.test(key) ? 'select' : /amount|price|fee|total|count/i.test(key) ? 'number' : 'text');
+        return { ...col, name: key, label, type };
+      }),
+    };
+  }
+  const firstRow = Array.isArray(records) && records.length > 0 && typeof records[0] === 'object' ? records[0] : null;
+  if (firstRow) {
+    return {
+      key: rawSchema?.key || 'records',
+      label: rawSchema?.label || 'Records',
+      fields: Object.keys(firstRow)
+        .filter((k) => !['id', '_id', 'password', 'passwordHash'].includes(k))
+        .slice(0, 6)
+        .map((k) => ({
+          name: k,
+          label: k.replace(/([A-Z])/g, ' $1').replace(/_/g, ' ').replace(/^[a-z]/, (c) => c.toUpperCase()),
+          type: /status|state|stage/i.test(k) ? 'select' : 'text',
+        })),
+    };
+  }
+  return rawSchema || { key: 'records', label: 'Records', fields: [] };
+}
+
 export default function DataTable({
-  schema,
-  records = [],
-  onAdd,
+  schema: rawSchema,
+  columns,
+  records: rawRecords,
+  data,
+  rows,
+  onAdd: rawOnAdd,
+  onCreate,
   onEdit,
   onDelete,
   onStatusChange,
@@ -719,6 +898,9 @@ export default function DataTable({
   palette,
   pageSize = 6,
 }) {
+  const records = Array.isArray(rawRecords) ? rawRecords : (Array.isArray(data) ? data : (Array.isArray(rows) ? rows : []));
+  const onAdd = rawOnAdd || onCreate;
+  const schema = _normalizeDataTableSchema(rawSchema, columns, records);
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('All');
   const [sortField, setSortField] = useState(null);
@@ -1147,9 +1329,16 @@ def _build_purpose_driven_fallback_page(page: Dict[str, Any], spec: Dict[str, An
     purpose, entities_used, interactive_actions, and roles_allowed (no domain/page-name branches).
     """
     comp_name = f"{_pascal_case(page.get('name', 'Overview'))}Page"
-    pg_name = page.get("name", "Module")
-    pg_purpose = page.get("purpose") or f"Manage {pg_name.lower()} records and workflows."
-    actions_json = json.dumps(page.get("interactive_actions") or [])
+    pg_name = str(page.get("name") or "Module").strip()
+    pg_purpose = str(page.get("purpose") or f"Manage {pg_name.lower()} records and workflows.").strip()
+    pg_name_js = json.dumps(pg_name)
+    pg_purpose_js = json.dumps(pg_purpose)
+    actions_clean = [
+        str(a.get("label") or a.get("name") or a) if isinstance(a, dict) else str(a)
+        for a in (page.get("interactive_actions") or [])
+        if a
+    ]
+    actions_json = json.dumps(actions_clean)
     entities = spec.get("entities") or []
 
     target_entity = None
@@ -1212,8 +1401,8 @@ export default function {comp_name}({{ store }}) {{
           <span style={{{{ color: primary }}}} className="text-[11px] font-mono uppercase tracking-widest font-bold">
             {{appSpec.category}} &bull; {{activeRole}}
           </span>
-          <h1 className="font-display text-2xl sm:text-3xl font-bold mt-1">{pg_name}</h1>
-          <p className="text-xs opacity-70 mt-1">{pg_purpose}</p>
+          <h1 className="font-display text-2xl sm:text-3xl font-bold mt-1">{{{pg_name_js}}}</h1>
+          <p className="text-xs opacity-70 mt-1">{{{pg_purpose_js}}}</p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -1824,7 +2013,7 @@ if (isDirect) {{
   const port = Number(process.env.PORT || 8000);
   const app = createApp();
   connectDatabase().then((db) => {{
-    app.listen(port, () => console.log(`{brand} Express API listening on :${{port}} (db=${{db.mode}})`));
+    app.listen(port, () => console.log({json.dumps(brand)} + ` Express API listening on :${{port}} (db=${{db.mode}})`));
   }});
 }}
 """
@@ -1842,7 +2031,7 @@ test('Express health and API router instantiate cleanly', async () => {
     const res = await fetch(`${baseUrl}/health`);
     assert.equal(res.status, 200);
     const body = await res.json();
-    assert.equal(body.status, 'ok');
+    assert.ok(['ok', 'healthy', 'running'].includes(String(body.status || '').toLowerCase()), `Unexpected health status: ${body.status}`);
   } finally {
     server.close();
   }

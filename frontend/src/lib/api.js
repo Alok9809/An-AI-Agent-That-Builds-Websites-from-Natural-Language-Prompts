@@ -40,8 +40,10 @@ async function request(endpoint, options = {}) {
   }
 
   let data
+  let rawText = ''
   try {
-    data = await response.json()
+    rawText = await response.text()
+    data = rawText ? JSON.parse(rawText) : null
   } catch {
     data = null
   }
@@ -53,9 +55,15 @@ async function request(endpoint, options = {}) {
         errorMessage = data.detail
       } else if (Array.isArray(data.detail) && data.detail.length > 0) {
         errorMessage = data.detail.map((d) => d.msg || JSON.stringify(d)).join(', ')
+      } else if (typeof data.detail === 'object') {
+        errorMessage = data.detail.message || JSON.stringify(data.detail)
       }
     } else if (data?.message) {
       errorMessage = data.message
+    } else if (rawText && !rawText.trim().startsWith('<')) {
+      errorMessage = `Server error (${response.status}): ${rawText.trim().slice(0, 180)}`
+    } else if (response.status >= 500) {
+      errorMessage = `Server error (${response.status} ${response.statusText || 'Internal Error'}). Please try again.`
     }
     throw new ApiError(response.status, errorMessage, data?.detail)
   }

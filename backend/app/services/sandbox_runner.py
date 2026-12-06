@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -17,6 +18,254 @@ from app.core.config import settings
 from app.services.workspace_manager import validate_relative_path, workspace_manager
 
 logger = logging.getLogger("forma.sandbox_runner")
+
+_ERROR_FILE_HINT_RE = re.compile(
+    r"(src/[A-Za-z0-9_./-]+\.(?:jsx|js|tsx|ts|css)|backend/[A-Za-z0-9_./-]+\.(?:py|js|json)|package\.json|index\.html|vite\.config\.[jt]s)"
+)
+
+_FRONTEND_RUNTIME_PROBE_JS = r"""
+const fs = require('fs');
+const path = require('path');
+
+const nm = process.env.FORMA_TOOL_NODE_MODULES || '';
+let Babel, React, ReactDOMServer;
+try {
+  Babel = require(path.join(nm, '@babel/standalone'));
+  React = require(path.join(nm, 'react'));
+  ReactDOMServer = require(path.join(nm, 'react-dom/server'));
+} catch (loadErr) {
+  console.log(JSON.stringify({ skipped: true, reason: loadErr.message, errors: [] }));
+  process.exit(0);
+}
+
+const root = process.cwd();
+const files = {};
+function walk(dir) {
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (['.git', 'node_modules', 'dist', 'backend', '.forma', 'tests'].includes(ent.name)) continue;
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) walk(full);
+    else files[path.relative(root, full).replace(/\\/g, '/')] = fs.readFileSync(full, 'utf8');
+  }
+}
+walk(root);
+
+const babelPluginImportMeta = ({ types: t }) => ({
+  visitor: {
+    MetaProperty(p) {
+      if (p.node.meta && p.node.meta.name === 'import' && p.node.property && p.node.property.name === 'meta') {
+        p.replaceWith(t.identifier('__formaImportMeta'));
+      }
+    },
+  },
+});
+
+const modules = {};
+const errors = [];
+for (const [fp, content] of Object.entries(files)) {
+  if (!fp.startsWith('src/') || !/\.(jsx?|tsx?)$/.test(fp)) continue;
+  try {
+    const prep = /\.(jsx|tsx)$/.test(fp) && !/import\s+React[\s,{*]/.test(content)
+      ? `import React from 'react';\n${content}`
+      : content;
+    const out = Babel.transform(prep, {
+      presets: [['env', { modules: 'commonjs' }], ['react', { runtime: 'classic' }]],
+      plugins: [babelPluginImportMeta],
+      filename: fp,
+    });
+    modules[fp] = out.code;
+  } catch (err) {
+    errors.push({ file: fp, error: `JSX/JS Syntax Error: ${err.message.split('\n')[0]}` });
+  }
+}
+
+if (errors.length > 0) {
+  console.log(JSON.stringify({ skipped: false, babel_ok: false, runtime_ok: false, errors }));
+  process.exit(2);
+}
+
+const memStorage = {
+  _d: {},
+  getItem(k) { return Object.prototype.hasOwnProperty.call(this._d, k) ? this._d[k] : null; },
+  setItem(k, v) { this._d[k] = String(v); },
+  removeItem(k) { delete this._d[k]; },
+};
+const winStub = {
+  localStorage: memStorage,
+  sessionStorage: memStorage,
+  location: { href: 'http://127.0.0.1/', pathname: '/' },
+  addEventListener: () => {},
+  removeEventListener: () => {},
+  open: () => null,
+};
+const docStub = {
+  getElementById: () => null,
+  querySelector: () => null,
+  addEventListener: () => {},
+  removeEventListener: () => {},
+};
+
+const cache = {};
+const icons = new Proxy({}, {
+  get: (_, prop) => {
+    if (prop === '__esModule') return true;
+    return function MockIcon(props) {
+      return React.createElement('svg', { 'data-lucide': String(prop), ...(props || {}) });
+    };
+  },
+});
+const ext = {
+  react: React,
+  'react/jsx-runtime': { jsx: React.createElement, jsxs: React.createElement, Fragment: React.Fragment },
+  'react-dom': { createRoot: () => ({ render: () => {} }) },
+  'react-dom/client': { createRoot: () => ({ render: () => {} }) },
+  'react-router-dom': {
+    BrowserRouter: (p) => React.createElement(React.Fragment, null, p.children),
+    HashRouter: (p) => React.createElement(React.Fragment, null, p.children),
+    Routes: (p) => React.createElement(React.Fragment, null, p.children),
+    Route: (p) => p.element || null,
+    Link: (p) => React.createElement('a', { href: p.to || '#', className: p.className }, p.children),
+    useNavigate: () => () => {},
+    useLocation: () => ({ pathname: '/' }),
+  },
+  'lucide-react': icons,
+  clsx: (...a) => a.filter(Boolean).join(' '),
+  'tailwind-merge': { twMerge: (s) => s },
+};
+
+function findMod(p) {
+  if (modules[p]) return p;
+  if (files[p] && (p.endsWith('.json') || p.endsWith('.css'))) return p;
+  for (const e of ['.jsx', '.js', '.tsx', '.ts', '.json', '.css']) {
+    if (modules[p + e]) return p + e;
+    if (files[p + e] && (e === '.json' || e === '.css')) return p + e;
+    if (modules[`${p}/index${e}`]) return `${p}/index${e}`;
+  }
+  return null;
+}
+
+function req(from, id) {
+  if (ext[id]) return ext[id];
+  if (!id.startsWith('.')) return {};
+  const parts = from.split('/').slice(0, -1);
+  for (const seg of id.split('/')) {
+    if (seg === '.') continue;
+    if (seg === '..') parts.pop();
+    else parts.push(seg);
+  }
+  const resolved = findMod(parts.join('/'));
+  if (!resolved) {
+    throw new Error(`Module '${id}' referenced from '${from}' could not be resolved`);
+  }
+  if (resolved.endsWith('.css')) return {};
+  if (resolved.endsWith('.json')) return JSON.parse(files[resolved]);
+  if (cache[resolved]) return cache[resolved].exports;
+  const m = { exports: {} };
+  cache[resolved] = m;
+  const fn = new Function(
+    'require', 'module', 'exports', 'React', '__formaImportMeta', 'window', 'document', 'localStorage', 'sessionStorage',
+    modules[resolved]
+  );
+  fn(
+    (r) => req(resolved, r),
+    m,
+    m.exports,
+    React,
+    { env: { MODE: 'preview', DEV: true, PROD: false } },
+    winStub,
+    docStub,
+    memStorage,
+    memStorage
+  );
+  return m.exports;
+}
+
+if (modules['src/App.jsx']) {
+  try {
+    const appMod = req('index.html', './src/App.jsx');
+    const App = appMod.default || appMod;
+    if (typeof App !== 'function') {
+      errors.push({ file: 'src/App.jsx', error: 'src/App.jsx default export is not a React component' });
+    } else {
+      const html = ReactDOMServer.renderToString(React.createElement(App));
+      if (html.includes('This view encountered a data formatting issue')) {
+        errors.push({ file: 'src/App.jsx', error: 'App rendered PageErrorBoundary fallback on startup' });
+      }
+    }
+  } catch (e) {
+    errors.push({ file: 'src/App.jsx', error: `Runtime error rendering App: ${e.message}` });
+  }
+}
+
+let seedMod = {};
+try {
+  if (modules['src/data/seedData.js']) seedMod = req('index.html', './src/data/seedData.js');
+} catch (seedErr) {
+  errors.push({ file: 'src/data/seedData.js', error: `Runtime error loading seedData: ${seedErr.message}` });
+}
+
+const schemas = seedMod.ENTITY_SCHEMAS || {};
+const records = seedMod.SEED_RECORDS || {};
+const roles = seedMod.ROLES || [{ name: 'Admin', permissions: ['create', 'read', 'update', 'delete'] }];
+const mockStore = {
+  appSpec: seedMod.APP_SPEC || {},
+  roles,
+  schemas,
+  getSchema: (k) => {
+    if (!k) return Object.values(schemas)[0] || null;
+    if (schemas[k]) return schemas[k];
+    const low = String(k).toLowerCase();
+    const hit = Object.keys(schemas).find((key) => key.toLowerCase() === low || String(schemas[key]?.name || '').toLowerCase() === low);
+    return hit ? schemas[hit] : (Object.values(schemas)[0] || null);
+  },
+  records: new Proxy(records, {
+    get: (target, prop) => {
+      if (typeof prop === 'string' && !(prop in target)) {
+        const hit = Object.keys(target).find((k) => k.toLowerCase() === prop.toLowerCase());
+        return hit ? target[hit] : [];
+      }
+      return target[prop] ?? [];
+    },
+  }),
+  activeRoute: seedMod.APP_SPEC?.pages?.[0]?.route || '/dashboard',
+  setActiveRoute: () => {},
+  activeRole: roles[0]?.name || 'Admin',
+  permissions: roles[0]?.permissions || ['read'],
+  hasPermission: () => true,
+  canAccessPage: () => true,
+  switchRole: () => {},
+  user: { name: roles[0]?.name || 'Admin', role: roles[0]?.name || 'Admin' },
+  signIn: () => {},
+  signOut: () => {},
+  createRecord: () => ({ id: 'tmp-1' }),
+  updateRecord: () => {},
+  deleteRecord: () => {},
+  resetDemoData: () => {},
+  toasts: [],
+  notify: () => {},
+  palette: seedMod.APP_SPEC?.palette || {},
+};
+
+for (const pf of Object.keys(modules).filter((k) => k.startsWith('src/pages/'))) {
+  try {
+    const pm = req('index.html', './' + pf);
+    const Pg = pm.default || pm;
+    if (typeof Pg !== 'function') {
+      errors.push({ file: pf, error: `${pf} must export a valid React function component` });
+      continue;
+    }
+    const pageHtml = ReactDOMServer.renderToString(React.createElement(Pg, { store: mockStore }));
+    if (pageHtml.includes('This view encountered a data formatting issue')) {
+      errors.push({ file: pf, error: `${pf} triggered PageErrorBoundary during render` });
+    }
+  } catch (perr) {
+    errors.push({ file: pf, error: `Runtime error rendering ${pf}: ${perr.message}` });
+  }
+}
+
+console.log(JSON.stringify({ skipped: false, babel_ok: true, runtime_ok: errors.length === 0, errors }));
+process.exit(errors.length === 0 ? 0 : 3);
+"""
 
 ALLOWED_EXECUTABLES = {"npm", "npm.cmd", "node", "node.exe", "python", "python3", "uvicorn", "docker"}
 
@@ -179,6 +428,8 @@ class SandboxRunner:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 **popen_kwargs,
             )
             try:
@@ -262,12 +513,82 @@ print(json.dumps({"health_status": h.json().get("status"), "paths": len(oa.json(
             "errors": errors,
         }
 
+    @staticmethod
+    def _extract_error_file_path(error_text: str, default_file: str = "src/App.jsx") -> str:
+        norm = (error_text or "").replace("\\", "/")
+        match = _ERROR_FILE_HINT_RE.search(norm)
+        if match:
+            return match.group(1)
+        if "tests/health.test.js" in norm:
+            return "backend/tests/health.test.js"
+        return default_file
+
+    async def run_frontend_syntax_and_runtime_check(self, project_id: str) -> Dict[str, Any]:
+        """
+        Compiles all frontend JS/JSX/TS/TSX modules via @babel/standalone and executes
+        ReactDOMServer.renderToString across src/App.jsx and every src/pages/*.jsx
+        to catch BOTH syntax errors and runtime crashes (e.g. TypeError on store.schemas)
+        before completing generation.
+        """
+        root = workspace_manager.get_project_root(project_id, create=False)
+        node_bin = shutil.which("node.exe") or shutil.which("node")
+        if not node_bin or not (root / "src").exists():
+            return {"ok": True, "checks": {"frontend_babel_runtime": "skipped"}, "errors": []}
+
+        local_nm = root / "node_modules"
+        repo_nm = Path(__file__).resolve().parents[3] / "frontend" / "node_modules"
+        tool_nm = None
+        for cand in (local_nm, repo_nm):
+            if (cand / "@babel" / "standalone").exists() and (cand / "react").exists() and (cand / "react-dom").exists():
+                tool_nm = cand
+                break
+        if tool_nm is None:
+            return {"ok": True, "checks": {"frontend_babel_runtime": "skipped_no_node_tools"}, "errors": []}
+
+        res = await self._run_allowlisted(
+            project_id,
+            [node_bin, "-e", _FRONTEND_RUNTIME_PROBE_JS],
+            cwd=root,
+            timeout_seconds=25,
+            env_extra={"FORMA_TOOL_NODE_MODULES": str(tool_nm)},
+        )
+        raw_out = (res.get("stdout") or "").strip().splitlines()
+        parsed: Optional[Dict[str, Any]] = None
+        for ln in reversed(raw_out):
+            if ln.strip().startswith("{"):
+                try:
+                    parsed = json.loads(ln.strip())
+                    break
+                except Exception:
+                    pass
+        if parsed is None:
+            if res["ok"]:
+                return {"ok": True, "checks": {"frontend_babel_runtime": True}, "errors": []}
+            err_txt = (res.get("stderr") or res.get("stdout") or "Frontend syntax/runtime check failed")[:1500]
+            return {
+                "ok": False,
+                "checks": {"frontend_babel_runtime": False},
+                "errors": [{"file": self._extract_error_file_path(err_txt), "error": err_txt}],
+            }
+        if parsed.get("skipped"):
+            return {"ok": True, "checks": {"frontend_babel_runtime": f"skipped:{parsed.get('reason', '')[:80]}"}, "errors": []}
+        errs = parsed.get("errors") or []
+        return {
+            "ok": len(errs) == 0,
+            "checks": {
+                "frontend_babel_syntax": bool(parsed.get("babel_ok", len(errs) == 0)),
+                "frontend_react_runtime": bool(parsed.get("runtime_ok", len(errs) == 0)),
+            },
+            "errors": errs,
+        }
+
     async def run_build_validation(self, project_id: str, install_deps: bool = True) -> Dict[str, Any]:
         """
-        Executes real Level 3 build/syntax/smoke checks inside the isolated project workspace:
-        - React + Vite: `npm install` (if node_modules missing or install_deps=True) + `npm run build`
-        - Node.js + Express backend: `node --check` on JS files + `npm install` + `npm test` if present
-        - Python FastAPI backend: `py_compile` on backend `.py` files
+        Executes real Level 3 build/syntax/runtime smoke checks inside the isolated project workspace:
+        - Frontend JS/JSX: @babel/standalone syntax compilation + React page render smoke test
+        - Backend FastAPI: `py_compile` on backend `.py` files
+        - Backend Node/Express: `node --check` on JS files + `npm install` + `npm test`
+        - React + Vite: `npm install` (when install_deps=True) + `npm run build`
         """
         root = workspace_manager.get_project_root(project_id, create=False)
         if not root.exists():
@@ -280,33 +601,13 @@ print(json.dumps({"health_status": h.json().get("status"), "paths": len(oa.json(
         errors: List[Dict[str, str]] = []
         checks: Dict[str, Any] = {}
 
-        # 1. Frontend Vite Build Check
-        has_pkg = (root / "package.json").exists()
-        if has_pkg and npm_bin:
-            if install_deps and not (root / "node_modules").exists():
-                inst = await self._run_allowlisted(
-                    project_id,
-                    [npm_bin, "install", "--no-audit", "--no-fund"],
-                    cwd=root,
-                    timeout_seconds=settings.SANDBOX_INSTALL_TIMEOUT_SECONDS,
-                )
-                checks["frontend_install"] = inst["ok"]
-                if not inst["ok"]:
-                    errors.append({"file": "package.json", "error": (inst["stderr"] or inst["stdout"] or "npm install failed")[:1200]})
-                    return {"ok": False, "checks": checks, "errors": errors, "logs": list(rt.logs)}
+        # 1. Fast zero-network Babel JSX syntax + React runtime render smoke check across ALL pages
+        fe_smoke = await self.run_frontend_syntax_and_runtime_check(project_id)
+        checks.update(fe_smoke.get("checks") or {})
+        if not fe_smoke.get("ok"):
+            errors.extend(fe_smoke.get("errors") or [])
 
-            bld = await self._run_allowlisted(
-                project_id,
-                [npm_bin, "run", "build"],
-                cwd=root,
-                timeout_seconds=settings.SANDBOX_BUILD_TIMEOUT_SECONDS,
-            )
-            checks["frontend_build"] = bld["ok"]
-            if not bld["ok"]:
-                combined_err = (bld["stderr"] + "\n" + bld["stdout"]).strip()
-                errors.append({"file": "src/App.jsx", "error": combined_err[:1800]})
-
-        # 2. Backend Node/Express Check
+        # 2. Fast Backend Syntax Check (Node --check / Python py_compile) before slower npm installs
         backend_dir = root / "backend"
         if (backend_dir / "package.json").exists() and node_bin:
             for js_file in sorted(backend_dir.rglob("*.js")):
@@ -317,11 +618,62 @@ print(json.dumps({"health_status": h.json().get("status"), "paths": len(oa.json(
                 chk = await self._run_allowlisted(project_id, [node_bin, "--check", str(js_file)], cwd=backend_dir, timeout_seconds=20)
                 if not chk["ok"]:
                     errors.append({"file": rel_js, "error": (chk["stderr"] or chk["stdout"])[:1200]})
+            checks["node_syntax"] = not any(e["file"].startswith("backend/") for e in errors)
+        elif backend_dir.exists():
+            py_files = [p for p in backend_dir.rglob("*.py") if ".venv" not in p.parts and "__pycache__" not in p.parts]
+            for pf in py_files:
+                rel_py = pf.relative_to(root).as_posix()
+                chk = await self._run_allowlisted(project_id, [sys.executable, "-m", "py_compile", str(pf)], cwd=backend_dir, timeout_seconds=15)
+                if not chk["ok"]:
+                    errors.append({"file": rel_py, "error": (chk["stderr"] or chk["stdout"])[:1200]})
+            checks["python_syntax"] = not any(e["file"].endswith(".py") for e in errors)
 
+        # Return early on syntax/runtime crashes so DebuggingAgent repairs before slower npm install
+        if errors:
+            return {
+                "ok": False,
+                "mode": rt.mode,
+                "checks": checks,
+                "errors": errors,
+                "logs": list(rt.logs),
+            }
+
+        # 3. Frontend Vite Build Check
+        has_pkg = (root / "package.json").exists()
+        if has_pkg and npm_bin:
+            if install_deps and not (root / "node_modules").exists():
+                inst = await self._run_allowlisted(
+                    project_id,
+                    [npm_bin, "install", "--prefer-offline", "--no-audit", "--no-fund", "--progress=false", "--loglevel=error"],
+                    cwd=root,
+                    timeout_seconds=settings.SANDBOX_INSTALL_TIMEOUT_SECONDS,
+                )
+                checks["frontend_install"] = inst["ok"]
+                if not inst["ok"]:
+                    errors.append({"file": "package.json", "error": (inst["stderr"] or inst["stdout"] or "npm install failed")[:1200]})
+                    return {"ok": False, "mode": rt.mode, "checks": checks, "errors": errors, "logs": list(rt.logs)}
+
+            if (root / "node_modules").exists():
+                bld = await self._run_allowlisted(
+                    project_id,
+                    [npm_bin, "run", "build"],
+                    cwd=root,
+                    timeout_seconds=settings.SANDBOX_BUILD_TIMEOUT_SECONDS,
+                )
+                checks["frontend_build"] = bld["ok"]
+                if not bld["ok"]:
+                    combined_err = (bld["stderr"] + "\n" + bld["stdout"]).strip()
+                    errors.append({
+                        "file": self._extract_error_file_path(combined_err, "src/App.jsx"),
+                        "error": combined_err[:1800],
+                    })
+
+        # 4. Backend Node/Express Dependency Install & Health Test
+        if (backend_dir / "package.json").exists() and node_bin:
             if install_deps and npm_bin and not (backend_dir / "node_modules").exists():
                 b_inst = await self._run_allowlisted(
                     project_id,
-                    [npm_bin, "install", "--no-audit", "--no-fund"],
+                    [npm_bin, "install", "--prefer-offline", "--no-audit", "--no-fund", "--progress=false", "--loglevel=error"],
                     cwd=backend_dir,
                     timeout_seconds=settings.SANDBOX_INSTALL_TIMEOUT_SECONDS,
                 )
@@ -338,17 +690,11 @@ print(json.dumps({"health_status": h.json().get("status"), "paths": len(oa.json(
                 )
                 checks["backend_test"] = b_test["ok"]
                 if not b_test["ok"]:
-                    errors.append({"file": "backend/server.js", "error": (b_test["stderr"] or b_test["stdout"])[:1200]})
-
-        # 3. Backend FastAPI Python Syntax Check
-        elif backend_dir.exists():
-            py_files = [p for p in backend_dir.rglob("*.py") if ".venv" not in p.parts and "__pycache__" not in p.parts]
-            for pf in py_files:
-                rel_py = pf.relative_to(root).as_posix()
-                chk = await self._run_allowlisted(project_id, [sys.executable, "-m", "py_compile", str(pf)], cwd=backend_dir, timeout_seconds=15)
-                if not chk["ok"]:
-                    errors.append({"file": rel_py, "error": (chk["stderr"] or chk["stdout"])[:1200]})
-            checks["python_syntax"] = not any(e["file"].endswith(".py") for e in errors)
+                    combined_b = (b_test["stderr"] + "\n" + b_test["stdout"]).strip()
+                    errors.append({
+                        "file": self._extract_error_file_path(combined_b, "backend/server.js"),
+                        "error": combined_b[:1200],
+                    })
 
         return {
             "ok": len(errors) == 0,

@@ -1,11 +1,14 @@
 import asyncio
 import logging
+import os
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Dict, Optional
 
 from fastapi import HTTPException, status
 
+from app.core.config import settings
 from app.db.mongodb import db_manager
 from app.services.agent_orchestrator import AgentOrchestrator
 from app.services.ai_provider import get_ai_provider
@@ -109,11 +112,18 @@ class AIBuilderService:
             orchestrator = AgentOrchestrator(provider=provider)
             final_payload: Optional[Dict[str, Any]] = None
 
+            run_live = bool(getattr(settings, "RUN_LIVE_BUILD_VALIDATION", True))
+            in_pytest = bool(os.getenv("PYTEST_CURRENT_TEST"))
+            install_deps = run_live and (provider.is_llm or not in_pytest)
+            last_db_sync_t = 0.0
+            last_db_stage = ""
             async for evt in orchestrator.execute_pipeline(
                 project_id=p_id,
                 prompt=prompt,
                 framework=framework,
                 style_preferences=style_preferences,
+                run_live_build=run_live,
+                install_deps=install_deps,
             ):
                 if generation_id in self._cancelled_ids:
                     self._cancelled_ids.discard(generation_id)
@@ -130,7 +140,12 @@ class AIBuilderService:
                     yield evt
                     return
 
-                await update_status(evt.get("stage", "generating"), int(evt.get("progress", 0)), evt.get("message", ""))
+                cur_stage = str(evt.get("stage", "generating"))
+                now_t = time.monotonic()
+                if cur_stage != last_db_stage or (now_t - last_db_sync_t) >= 4.0:
+                    await update_status(cur_stage, int(evt.get("progress", 0)), evt.get("message", ""))
+                    last_db_stage = cur_stage
+                    last_db_sync_t = now_t
                 yield evt
 
             if not final_payload:
@@ -201,7 +216,8 @@ class AIBuilderService:
                             },
                         )
                     else:
-                        await db_manager.projects.insert_one(final_project)
+                        db_doc = {**final_project, "created_at": now, "updated_at": now}
+                        await db_manager.projects.insert_one(db_doc)
                         await db_manager.project_versions.insert_one({
                             "id": str(uuid.uuid4()),
                             "project_id": p_id,
@@ -267,10 +283,13 @@ class AIBuilderService:
                 updated_files["index.html"] = updated_html
                 modified_paths = ["index.html"]
                 summary = f"Updated index.html for: {instruction[:80]}"
-        except RuntimeError as exc:
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.error("Project edit failed for %s: %s", project_id, exc, exc_info=True)
             raise HTTPException(
                 status_code=422,
-                detail=str(exc),
+                detail=str(exc) or "Modification failed. Please try again.",
             ) from exc
 
         from app.schemas.projects import ProjectUpdate
@@ -305,16 +324,26 @@ class AIBuilderService:
         instruction: str,
         spec: Optional[Dict[str, Any]] = None,
         selected_element: Optional[Dict[str, Any]] = None,
+        project_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Context-aware modification endpoint for in-session/guest projects before saving to MongoDB.
         """
+        valid_pid: Optional[str] = None
+        if project_id:
+            try:
+                if workspace_manager.get_project_root(project_id, create=False).exists():
+                    valid_pid = project_id
+            except Exception:
+                valid_pid = None
+
         try:
             updated_files, modified_paths, summary = await modify_project_files_async(
                 files=files,
                 instruction=instruction,
                 spec=spec,
                 selected_element=selected_element,
+                project_id=valid_pid,
             )
             return {
                 "files": updated_files,
@@ -322,10 +351,13 @@ class AIBuilderService:
                 "summary": summary,
                 "html": updated_files.get("index.html", ""),
             }
-        except RuntimeError as exc:
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.error("Stateless edit failed: %s", exc, exc_info=True)
             raise HTTPException(
                 status_code=422,
-                detail=str(exc),
+                detail=str(exc) or "Modification failed. Please try again.",
             ) from exc
 
 

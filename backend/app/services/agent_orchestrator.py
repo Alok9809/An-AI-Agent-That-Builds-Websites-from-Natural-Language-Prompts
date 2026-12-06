@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 from app.core.config import settings
@@ -15,10 +16,12 @@ from app.services.code_generator import (
 )
 from app.services.code_validator import (
     _find_missing_react_hooks,
+    _repair_invalid_lucide_icons,
     _repair_missing_react_hook_imports,
+    sanitize_runtime_contracts,
     validate_project_files,
 )
-from app.services.debugging_loop import run_autonomous_debug_loop
+from app.services.debugging_loop import identify_affected_files, run_autonomous_debug_loop
 from app.services.project_memory import (
     build_project_context,
     build_project_index,
@@ -37,15 +40,32 @@ def sanitize_llm_page_theme(code: str, spec: Dict[str, Any]) -> str:
     exact color_palette tokens rather than mixing hardcoded blue/light Tailwind classes.
     """
     theme_mode = str((spec.get("ui_preferences") or {}).get("theme_mode", "dark")).lower()
-    if theme_mode != "dark" or not code:
+    if not code:
         return code
 
     pal = spec.get("color_palette") or {}
-    card = pal.get("card", "#13221D")
-    surface = pal.get("surface", "#0D1714")
-    border = pal.get("border", "#1F352E")
-    text = pal.get("text", "#F1F5F9")
-    muted = pal.get("muted", "#94A3B8")
+    bg = pal.get("background", "#09090B" if theme_mode == "dark" else "#F8FAFC")
+    card = pal.get("card", "#13221D" if theme_mode == "dark" else "#FFFFFF")
+    surface = pal.get("surface", "#0D1714" if theme_mode == "dark" else "#F1F5F9")
+    border = pal.get("border", "#1F352E" if theme_mode == "dark" else "#E2E8F0")
+    text = pal.get("text", "#F1F5F9" if theme_mode == "dark" else "#0F172A")
+    muted = pal.get("muted", "#94A3B8" if theme_mode == "dark" else "#475569")
+    primary = pal.get("primary", "#10B981")
+    accent = pal.get("accent") or primary
+
+    bootstrap_rewrites = (
+        (re.compile(r"\bbg-\[#(?:343a40|212529)\]", re.IGNORECASE), f"bg-[{bg}] text-[{text}]"),
+        (re.compile(r"\bbg-\[#(?:495057)\]", re.IGNORECASE), f"bg-[{surface}] text-[{text}]"),
+        (re.compile(r"\bbg-\[#(?:555960|6c757d)\]", re.IGNORECASE), f"bg-[{card}] text-[{text}]"),
+        (re.compile(r"\bbg-\[#(?:0056b3|007bff|0d6efd|3867ff)\]", re.IGNORECASE), f"bg-[{primary}] text-white"),
+        (re.compile(r"\btext-\[#(?:0056b3|007bff|0d6efd|3867ff)\]", re.IGNORECASE), f"text-[{accent}]"),
+        (re.compile(r"\bborder-\[#(?:6c757d|495057|343a40)\]", re.IGNORECASE), f"border-[{border}]"),
+    )
+    for pattern, repl in bootstrap_rewrites:
+        code = pattern.sub(repl, code)
+
+    if theme_mode != "dark":
+        return code
 
     rewrites = (
         (re.compile(r"\bbg-white\b"), f"bg-[{card}] text-[{text}]"),
@@ -104,6 +124,8 @@ def _check_backend_module_quality(path: str, code: str, backend_stack: str) -> b
     elif path.endswith(".js") and path.startswith("backend/"):
         if not any(tok in code for tok in ("function ", "=>", "export ", "router", "app.")):
             return False
+        if path.startswith("backend/tests/") and ("t.request(" in code or "supertest" in code):
+            return False
     return True
 
 
@@ -139,7 +161,8 @@ class AgentOrchestrator:
         is_backend: bool = False,
     ) -> Dict[str, Any]:
         """Generates one file via AI with validation & targeted retry before ever using baseline fallback."""
-        retries = min(2, max(1, int(getattr(settings, "AI_MAX_RETRIES", 1))))
+        is_local = isinstance(self.provider, LocalOllamaProvider)
+        retries = 0 if is_local else min(2, max(1, int(getattr(settings, "AI_MAX_RETRIES", 1))))
         cur_prompt = file_prompt
         last_error: Optional[str] = None
         repaired_on_retry = False
@@ -154,8 +177,10 @@ class AgentOrchestrator:
                 cleaned = strip_code_fences(raw)
                 if is_page_jsx:
                     cleaned = sanitize_llm_page_theme(cleaned, spec)
-                    cleaned = re.sub(r"\b(store\.records\.[A-Za-z0-9_$]+)\[0\]\.", r"\1?.[0]?.", cleaned)
-                    cleaned = re.sub(r"\b(store\.records\[[^\]]+\])\[0\]\.", r"\1?.[0]?.", cleaned)
+                    cleaned, icon_notes = _repair_invalid_lucide_icons(cleaned)
+                    cleaned, contract_notes = sanitize_runtime_contracts(cleaned)
+                    if icon_notes or contract_notes:
+                        repaired_on_retry = True
                     missing_hooks = _find_missing_react_hooks(cleaned)
                     if missing_hooks:
                         cleaned = _repair_missing_react_hook_imports(cleaned, missing_hooks)
@@ -210,9 +235,18 @@ class AgentOrchestrator:
         prompt: str,
         framework: str = "react",
         style_preferences: Optional[Dict[str, Any]] = None,
-        run_live_build: bool = False,
-        install_deps: bool = False,
+        run_live_build: Optional[bool] = None,
+        install_deps: Optional[bool] = None,
     ) -> AsyncIterator[Dict[str, Any]]:
+        effective_live_build = (
+            bool(getattr(settings, "RUN_LIVE_BUILD_VALIDATION", True))
+            if run_live_build is None
+            else bool(run_live_build)
+        )
+        effective_install_deps = bool(effective_live_build) if install_deps is None else bool(install_deps)
+        pipeline_t0 = time.monotonic()
+        is_local_model = isinstance(self.provider, LocalOllamaProvider)
+        local_codegen_budget = int(getattr(settings, "AI_LOCAL_CODEGEN_BUDGET_SECONDS", 145) or 145)
         tasks: List[AgentTaskSpec] = [
             AgentTaskSpec(task_id="t1", agent="planner", title="Requirement Analysis"),
             AgentTaskSpec(task_id="t2", agent="planner", title="Development Planning"),
@@ -320,6 +354,7 @@ class AgentOrchestrator:
         _snapshot(3, "completed")
 
         generated_files: Dict[str, str] = {}
+        baseline_files: Dict[str, str] = {}
         exports_registry: Dict[str, Dict[str, Any]] = {}
 
         if not self.provider.is_llm:
@@ -424,54 +459,125 @@ class AgentOrchestrator:
                 {"name": r.get("name"), "permissions": r.get("permissions") or ["read"]}
                 for r in (spec.get("roles") or [])
             ]
+            primary_hex = palette.get("primary", "#10B981")
+            secondary_hex = palette.get("secondary", "#0D9488")
+            accent_hex = palette.get("accent", "#34D399")
+            bg_hex = palette.get("background", "#09090B" if theme_mode == "dark" else "#F8FAFC")
+            surface_hex = palette.get("surface", "#111318" if theme_mode == "dark" else "#F1F5F9")
+            card_hex = palette.get("card", "#181B22" if theme_mode == "dark" else "#FFFFFF")
+            border_hex = palette.get("border", "#272A35" if theme_mode == "dark" else "#E2E8F0")
+            text_hex = palette.get("text", "#F8FAFC" if theme_mode == "dark" else "#0F172A")
+
             theme_rule = (
-                f"Theme MUST match app dark palette: bg={palette.get('background', '#080B14')}, card={palette.get('card', '#111A30')}, "
-                f"border={palette.get('border', '#252B3A')}, text={palette.get('text', '#F5F5F7')}, primary={palette.get('primary', '#3867FF')}. "
-                "NEVER use bg-white, bg-gray-50, bg-gray-100, bg-gray-200, or text-gray-900."
-                if theme_mode == "dark"
-                else f"Theme palette: bg={palette.get('background', '#F8FAFC')}, card={palette.get('card', '#FFFFFF')}, primary={palette.get('primary', '#2563EB')}."
+                f"Design Tokens ({theme_mode} theme) — USE ONLY these exact palette colors via Tailwind arbitrary hex or inline style:\n"
+                f"  bg=[{bg_hex}], surface=[{surface_hex}], card=[{card_hex}], border=[{border_hex}], text=[{text_hex}], primary=[{primary_hex}], accent=[{accent_hex}].\n"
+                + (
+                    "FORBIDDEN in dark mode: bg-white, bg-gray-50/100/200, text-gray-900, and ALL Bootstrap hexes (#343a40, #495057, #555960, #6c757d, #0056b3, #007bff)."
+                    if theme_mode == "dark"
+                    else "FORBIDDEN: Bootstrap hexes (#343a40, #495057, #555960, #6c757d, #0056b3, #007bff)."
+                )
             )
 
-            shared_exports_ctx = {
-                k: exports_registry[k]
-                for k in ("src/data/seedData.js", "src/hooks/useAppStore.js", "src/components/DataTable.jsx", "src/components/EntityFormModal.jsx")
-                if k in exports_registry
-            }
+            default_entity_key = entities_brief[0]["exactRecordKey"] if entities_brief else "records"
+            page_system_prompt = (
+                f"Senior React + Tailwind Engineer for {brand} ({theme_mode} mode). Keep code strictly ~24-35 lines with ZERO comments.\n"
+                "<DataTable /> ALREADY provides search, filter, sort & pagination — DO NOT write search/filter UI.\n"
+                "Exact template to follow:\n"
+                "import React, { useState } from 'react';\n"
+                "import { Plus, Users } from 'lucide-react';\n"
+                "import DataTable from '../components/DataTable.jsx';\n"
+                "import EntityFormModal from '../components/EntityFormModal.jsx';\n"
+                "export default function ExamplePage({ store = {} }) {\n"
+                "  const [modal, setModal] = useState({ open: false, record: null });\n"
+                "  const key = 'records';\n"
+                "  const schema = store?.getSchema?.(key) || store?.schemas?.[key] || Object.values(store?.schemas || {})[0];\n"
+                "  const rows = Array.isArray(store?.records?.[key]) ? store.records[key] : [];\n"
+                "  return (\n"
+                "    <div className=\"space-y-4\">\n"
+                "      <div className=\"flex items-center justify-between\">\n"
+                "        <h1 className=\"text-xl font-bold\">Title</h1>\n"
+                "        {store?.hasPermission?.('create') && <button onClick={() => setModal({ open: true, record: null })} className=\"px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1\"><Plus className=\"w-3.5 h-3.5\" />New</button>}\n"
+                "      </div>\n"
+                "      <DataTable schema={schema} records={rows} onAdd={() => setModal({ open: true, record: null })} onEdit={(r) => setModal({ open: true, record: r })} onDelete={(r) => store?.deleteRecord?.(key, r.id)} canEdit={store?.hasPermission?.('update')} canDelete={store?.hasPermission?.('delete')} palette={store?.palette} />\n"
+                "      <EntityFormModal isOpen={modal.open} onClose={() => setModal({ open: false, record: null })} schema={schema} initialRecord={modal.record} onSubmit={(d) => { modal.record ? store?.updateRecord?.(key, modal.record.id, d) : store?.createRecord?.(key, d); setModal({ open: false, record: null }); }} palette={store?.palette} />\n"
+                "    </div>\n"
+                "  );\n"
+                "}\n"
+                "Output ONLY valid JSX (real lucide-react icons only, NO Hi*/Fa*/Md*; compute KPI counts via Array.isArray(store?.records?.[key]) ? store.records[key].length : 0)."
+            )
 
-            async def _build_page(fpath: str) -> Dict[str, Any]:
+            entity_keys_summary = [
+                {"name": e.get("name"), "key": e.get("exactRecordKey")}
+                for e in entities_brief
+            ]
+
+            progress_queue: asyncio.Queue = asyncio.Queue()
+
+            async def _build_page(fpath: str, slot_idx: int) -> None:
                 async with sem:
+                    await progress_queue.put({"_evt": "starting", "fpath": fpath, "slot": slot_idx})
                     comp_name = fpath.split("/")[-1].replace(".jsx", "")
                     planned_meta = planned_by_path.get(fpath, {})
-                    page_prompt = (
-                        f"Write src/pages/{comp_name}.jsx for {brand} ({spec.get('application_category')}).\n"
-                        f"Prompt goal: {prompt[:240]}\n"
-                        f"Page Purpose: {planned_meta.get('purpose', comp_name)}\n"
-                        f"Related Entities & APIs: {json.dumps({'entities': planned_meta.get('related_entities', []), 'apis': planned_meta.get('related_apis', [])})}\n"
-                        f"All Entities (USE exact `exactRecordKey` inside store.records[key]): {json.dumps(entities_brief)}\n"
-                        f"Roles & RBAC permissions: {json.dumps(roles_brief)}\n"
-                        f"Upstream Shared Exports: {json.dumps(shared_exports_ctx)}\n"
-                        f"{theme_rule}\n"
-                        "Props: { store } where store.records[exactRecordKey] is an ARRAY, plus store.hasPermission('create'|'read'|'update'|'delete'), store.activeRole, store.createRecord, store.updateRecord, store.deleteRecord.\n"
-                        "UI Quality: Include real domain workflows, search/filter controls, validated modal/form actions, loading/empty/error states, KPI summary cards, and role gating via `store.hasPermission?.(...)`.\n"
-                        "Safety: Guard ALL array/index reads (`const list = Array.isArray(store.records?.[key]) ? store.records[key] : [];`). Never stub actions with alert().\n"
-                        f"Start with `import React, {{ useState }} from 'react';`, export default function {comp_name}({{ store }}). "
-                        "Only import from 'react' or 'lucide-react'. Output ONLY valid JSX code."
+                    related_list = [str(x).lower() for x in (planned_meta.get("related_entities") or [])]
+                    target_entity = next(
+                        (
+                            eb["exactRecordKey"]
+                            for eb in entities_brief
+                            if str(eb.get("name", "")).lower() in related_list
+                            or str(eb.get("exactRecordKey", "")).lower() in related_list
+                        ),
+                        default_entity_key,
                     )
+                    page_prompt = (
+                        f"Write src/pages/{comp_name}.jsx (~25-35 lines) for {brand}: {planned_meta.get('purpose', comp_name)}.\n"
+                        f"Primary key='{target_entity}', all keys={json.dumps([e['key'] for e in entity_keys_summary])}.\n"
+                        f"{theme_rule}\n"
+                        f"Add 3 domain KPI cards (`grid-cols-1 sm:grid-cols-3`) + `<DataTable />` + `<EntityFormModal />`. Export `export default function {comp_name}({{ store = {{}} }})`. Output ONLY JSX."
+                    )
+                    if is_local_model and slot_idx > 1 and (time.monotonic() - pipeline_t0) >= local_codegen_budget:
+                        await progress_queue.put({
+                            "_evt": "done",
+                            "fpath": fpath,
+                            "ok": True,
+                            "content": generated_files.get(fpath, ""),
+                            "status": "BASELINE_GENERATED",
+                            "retries": 0,
+                            "error": None,
+                        })
+                        return
                     res = await self._generate_validated_file(
                         fpath=fpath,
                         file_prompt=page_prompt,
-                        system_prompt=f"Output ONLY valid React JSX code for a {theme_mode}-themed Vite page component. No markdown fences.",
+                        system_prompt=page_system_prompt,
                         current_files=generated_files,
                         spec=spec,
                         plan=plan,
                         is_page_jsx=True,
                     )
-                    return {"fpath": fpath, **res}
+                    await progress_queue.put({"_evt": "done", "fpath": fpath, **res})
 
             fatal_disconnect = False
             consecutive_failures = 0
-            page_results = await asyncio.gather(*[_build_page(fp) for fp in page_files]) if page_files else []
-            for idx, res in enumerate(page_results, start=1):
+            page_tasks = [asyncio.create_task(_build_page(fp, i)) for i, fp in enumerate(page_files, start=1)] if page_files else []
+            done_count = 0
+            while done_count < len(page_files):
+                ev_item = await progress_queue.get()
+                if ev_item.get("_evt") == "starting":
+                    fp_start = ev_item["fpath"]
+                    slot_i = ev_item["slot"]
+                    yield {
+                        "stage": "frontend_generation",
+                        "agent": "frontend",
+                        "progress": self._calc_progress(tasks, (done_count + 0.15) / max(1, len(page_files))),
+                        "current_file": fp_start,
+                        "completed_files": completed_files[-15:],
+                        "retry_count": total_retries,
+                        "message": f"[FrontendAgent] ({slot_i}/{len(page_files)}) Generating {fp_start}...",
+                    }
+                    continue
+
+                done_count += 1
+                res = ev_item
                 fp = res["fpath"]
                 total_retries += int(res.get("retries", 0))
                 if res["ok"] and res["content"]:
@@ -484,17 +590,20 @@ class AgentOrchestrator:
                     yield {
                         "stage": "frontend_generation",
                         "agent": "frontend",
-                        "progress": self._calc_progress(tasks, idx / max(1, len(page_files))),
+                        "progress": self._calc_progress(tasks, done_count / max(1, len(page_files))),
                         "current_file": fp,
                         "completed_files": completed_files[-15:],
                         "retry_count": total_retries,
-                        "message": f"[FrontendAgent] ({idx}/{len(page_files)}) {res['status']}: {fp}",
+                        "message": f"[FrontendAgent] ({done_count}/{len(page_files)}) {res['status']}: {fp}",
                         "file": {"path": fp, "size": len(res["content"]), "status": res["status"]},
                     }
                 elif res.get("fatal"):
                     file_statuses[fp] = "FAILED"
                     failed_files.append({"file": fp, "error": res.get("error") or "Connection lost"})
                     fatal_disconnect = True
+                    for t in page_tasks:
+                        if not t.done():
+                            t.cancel()
                     break
                 else:
                     consecutive_failures += 1
@@ -504,12 +613,14 @@ class AgentOrchestrator:
                     yield {
                         "stage": "frontend_generation",
                         "agent": "frontend",
-                        "progress": self._calc_progress(tasks, idx / max(1, len(page_files))),
+                        "progress": self._calc_progress(tasks, done_count / max(1, len(page_files))),
                         "current_file": fp,
                         "retry_count": total_retries,
-                        "message": f"[FrontendAgent] ({idx}/{len(page_files)}) Kept BASELINE_GENERATED for {fp} ({(res.get('error') or '')[:90]})",
+                        "message": f"[FrontendAgent] ({done_count}/{len(page_files)}) Kept BASELINE_GENERATED for {fp} ({(res.get('error') or '')[:90]})",
                         "file": {"path": fp, "size": len(generated_files[fp]), "status": "BASELINE_GENERATED"},
                     }
+            if page_tasks:
+                await asyncio.gather(*page_tasks, return_exceptions=True)
 
             _snapshot(4, "completed" if not fatal_disconnect else "failed")
 
@@ -519,10 +630,18 @@ class AgentOrchestrator:
                 if p in generated_files and p.startswith("backend/")
             ]
             if plan.get("include_backend") and backend_all_paths and not fatal_disconnect:
-                backend_code_paths = [
-                    p for p in backend_all_paths
-                    if p.endswith((".py", ".js"))
-                ]
+                is_local_provider = isinstance(self.provider, LocalOllamaProvider)
+                # Keep test harnesses & fixed server adapters deterministic on local models; focus AI backend codegen on domain API routes
+                if is_local_provider and plan.get("backend_stack") == "node-express":
+                    backend_code_paths = [
+                        p for p in backend_all_paths
+                        if p == "backend/src/routes/api.js"
+                    ]
+                else:
+                    backend_code_paths = [
+                        p for p in backend_all_paths
+                        if p.endswith((".py", ".js")) and not p.startswith("backend/tests/")
+                    ]
                 enable_backend_llm = bool(getattr(settings, "AI_ENABLE_BACKEND_LLM", True))
                 yield {
                     "stage": "backend_generation",
@@ -533,7 +652,8 @@ class AgentOrchestrator:
                 }
 
                 for b_idx, bpath in enumerate(backend_all_paths, start=1):
-                    if not enable_backend_llm or bpath not in backend_code_paths:
+                    over_local_budget = is_local_model and (time.monotonic() - pipeline_t0) >= (local_codegen_budget + 25)
+                    if not enable_backend_llm or bpath not in backend_code_paths or over_local_budget:
                         completed_files.append(bpath)
                         yield {
                             "stage": "backend_generation",
@@ -545,33 +665,43 @@ class AgentOrchestrator:
                         }
                         continue
 
+                    yield {
+                        "stage": "backend_generation",
+                        "agent": "backend",
+                        "progress": self._calc_progress(tasks, (b_idx - 0.6) / max(1, len(backend_all_paths))),
+                        "current_file": bpath,
+                        "message": f"[BackendAgent] ({b_idx}/{len(backend_all_paths)}) Generating {bpath}...",
+                    }
                     planned_meta = planned_by_path.get(bpath, {})
                     dep_paths = planned_meta.get("depends_on") or []
                     upstream_ctx = {
                         dp: {
                             "exports": exports_registry.get(dp, {}),
-                            "snippet": generated_files[dp][:1200],
+                            "snippet": generated_files[dp][:500],
                         }
                         for dp in dep_paths
                         if dp in generated_files and not dp.endswith((".txt", ".json", ".example"))
                     }
+                    backend_stack_val = plan.get("backend_stack", "fastapi")
+                    esm_rules = ""
+                    if backend_stack_val == "node-express":
+                        b_deps = sorted((json.loads(generated_files.get("backend/package.json", "{}")).get("dependencies") or {}).keys())
+                        esm_rules = (
+                            "Node ESM Rules (`backend/package.json` uses `\"type\": \"module\"`):\n"
+                            "- Use ES `import ... from '...'` and `export ...` ONLY. NEVER `require()` or `module.exports`.\n"
+                            f"- Allowed external npm packages: {json.dumps(b_deps)} plus built-ins (`node:crypto`, `node:test`, `node:assert/strict`). NEVER invent `helmet`, `jsonwebtoken`, `bcrypt`, `zod`, or `supertest`.\n"
+                            "- Exact relative imports with `.js` extensions (from `backend/server.js` use `./src/config/db.js`, `./src/middleware/auth.js`, `./src/routes/api.js`).\n"
+                            "- For `backend/src/routes/api.js`, export `export function createApiRouter()` and import `{ getStore }` from `'../config/db.js'` and `{ ENTITY_SCHEMAS, SEED_DATA }` from `'../models/schemas.js'`.\n"
+                            "- For `backend/server.js`, export `export function createApp()` returning Express `app` + `export default app`.\n"
+                            "- For `backend/tests/health.test.js`, use `import test from 'node:test'`, `import assert from 'node:assert/strict'`, and `import { createApp } from '../server.js'`.\n"
+                        )
                     b_prompt = (
-                        f"Write complete production code for `{bpath}`.\n"
-                        f"Application: {brand} ({spec.get('application_category')})\n"
-                        f"User Prompt: {prompt[:260]}\n"
-                        f"Stack: {plan.get('backend_stack')} | Database: {plan.get('database_type')}\n"
-                        f"File Role: {planned_meta.get('purpose', bpath)}\n"
-                        f"Required Exports: {json.dumps(planned_meta.get('exports', []))}\n"
-                        f"API Contracts: {json.dumps((spec.get('api_requirements') or [])[:16])}\n"
-                        f"Entities: {json.dumps(entities_brief)}\n"
-                        f"Roles & Permissions: {json.dumps(roles_brief)}\n"
-                        f"Upstream Backend Dependencies: {json.dumps(upstream_ctx, indent=2)[:2800]}\n\n"
-                        "Requirements:\n"
-                        "- Implement real validation, RBAC role enforcement, error handling, CRUD/business logic, and `/health` check.\n"
-                        "- For `backend/server.js`, export `export function createApp()` returning the Express `app` (and `export default app`) cleanly.\n"
-                        "- For `backend/tests/*`, import ONLY exact exported symbols present in upstream dependencies.\n"
-                        "- Match upstream dependency export names cleanly and never expose credentials.\n"
-                        "Output ONLY raw complete file source code with zero markdown fences."
+                        f"Write complete production code for `{bpath}` (<65 lines, ZERO comments).\n"
+                        f"{brand} | {backend_stack_val} + {plan.get('database_type')} | Exports: {json.dumps(planned_meta.get('exports', []))}\n"
+                        f"Entities: {json.dumps([e['exactRecordKey'] for e in entities_brief])} | Roles: {json.dumps([r['name'] for r in roles_brief])}\n"
+                        f"Deps: {json.dumps(upstream_ctx)[:700]}\n"
+                        f"{esm_rules}"
+                        "Include real validation, RBAC role checks, CRUD logic, and `/health`. Output ONLY raw source code."
                     )
                     res = await self._generate_validated_file(
                         fpath=bpath,
@@ -640,7 +770,17 @@ class AgentOrchestrator:
             has_vite_proxy = "vite.config.js" in generated_files and "/api" in generated_files["vite.config.js"]
             api_client_code = generated_files.get("src/services/apiClient.js", "")
             backend_entry = generated_files.get("backend/main.py") or generated_files.get("backend/server.js") or ""
-            if "/health" not in backend_entry and self.provider.is_llm and getattr(settings, "AI_ENABLE_INTEGRATION_AGENT", True):
+            has_any_health = any(
+                "/health" in content
+                for bp, content in generated_files.items()
+                if bp.startswith("backend/")
+            )
+            if (
+                not has_any_health
+                and self.provider.is_llm
+                and not isinstance(self.provider, LocalOllamaProvider)
+                and getattr(settings, "AI_ENABLE_INTEGRATION_AGENT", True)
+            ):
                 entry_path = "backend/main.py" if "backend/main.py" in generated_files else "backend/server.js"
                 if entry_path in generated_files:
                     fix_res = await self._generate_validated_file(
@@ -663,7 +803,7 @@ class AgentOrchestrator:
         project_index = build_project_index(generated_files, spec=spec, plan=plan)
         _snapshot(6, "completed")
 
-        # Stage 8 & 9: TestingAgent -> DebuggingAgent Multi-Level Validation Loop
+        # Stage 8 & 9: TestingAgent -> DebuggingAgent Multi-Level Validation & Build-Repair Loop
         yield {
             "stage": "validation",
             "agent": "testing",
@@ -673,47 +813,135 @@ class AgentOrchestrator:
             "validation_status": "running",
         }
 
-        if run_live_build:
+        if effective_live_build:
             yield {
                 "stage": "testing",
                 "agent": "testing",
-                "progress": self._calc_progress(tasks, 0.5),
-                "message": "[TestingAgent] Running Level 3 (live build) & Level 4/5 (functional/runtime) sandbox verification...",
+                "progress": self._calc_progress(tasks, 0.45),
+                "message": "[TestingAgent] Running full workspace build, JSX/JS syntax & runtime verification...",
                 "tasks": [t.model_dump() for t in tasks],
                 "build_status": "running",
             }
 
+        dbg_queue: asyncio.Queue = asyncio.Queue()
         debug_events: List[Dict[str, Any]] = []
 
         async def _capture_dbg(evt: Dict[str, Any]):
             debug_events.append(evt)
+            await dbg_queue.put({"_evt": "dbg", "payload": evt})
 
-        debug_res = await run_autonomous_debug_loop(
-            project_id=project_id,
-            files=generated_files,
-            provider=self.provider,
-            plan=plan,
-            spec=spec,
-            file_statuses=file_statuses,
-            run_live_build=run_live_build,
-            install_deps=install_deps,
-            on_event=_capture_dbg,
-        )
+        async def _run_dbg():
+            try:
+                dbg_iters = 0 if (is_local_model and (time.monotonic() - pipeline_t0) >= (local_codegen_budget + 40)) else None
+                res = await run_autonomous_debug_loop(
+                    project_id=project_id,
+                    files=generated_files,
+                    provider=self.provider,
+                    plan=plan,
+                    spec=spec,
+                    file_statuses=file_statuses,
+                    run_live_build=effective_live_build,
+                    install_deps=effective_install_deps,
+                    max_iterations=dbg_iters,
+                    on_event=_capture_dbg,
+                )
+                await dbg_queue.put({"_evt": "done", "result": res})
+            except Exception as exc:
+                await dbg_queue.put({"_evt": "exc", "error": exc})
 
-        for devt in debug_events:
-            total_retries += 1
-            yield {
-                "stage": "debugging",
-                "agent": "debugging",
-                "progress": self._calc_progress(tasks),
-                "retry_count": total_retries,
-                "message": devt.get("message", "[DebuggingAgent] Applying targeted fix..."),
-                "tasks": _snapshot(8, "in_progress"),
-            }
+        dbg_task = asyncio.create_task(_run_dbg())
+        debug_res: Optional[Dict[str, Any]] = None
+        while True:
+            item = await dbg_queue.get()
+            if item["_evt"] == "dbg":
+                devt = item["payload"]
+                if devt.get("stage") == "debugging":
+                    total_retries += 1
+                    yield {
+                        "stage": "debugging",
+                        "agent": "debugging",
+                        "progress": self._calc_progress(tasks, 0.65),
+                        "retry_count": total_retries,
+                        "message": devt.get("message", "[DebuggingAgent] Applying targeted syntax/runtime fix..."),
+                        "tasks": _snapshot(8, "in_progress"),
+                    }
+                else:
+                    yield {
+                        "stage": devt.get("stage", "testing"),
+                        "agent": devt.get("agent", "testing"),
+                        "progress": self._calc_progress(tasks, 0.55),
+                        "message": devt.get("message", "[TestingAgent] Running build & runtime checks..."),
+                        "tasks": [t.model_dump() for t in tasks],
+                        "build_status": "running",
+                    }
+            elif item["_evt"] == "done":
+                debug_res = item["result"]
+                break
+            elif item["_evt"] == "exc":
+                await dbg_task
+                raise item["error"]
+        await dbg_task
 
         project_files = debug_res["files"]
         file_statuses = debug_res.get("file_statuses") or file_statuses
         validation = debug_res["validation"]
+
+        # Guaranteed clean build recovery: if AI-generated optional page/backend files still fail after repair loops,
+        # restore failing AI/repaired files to verified baseline implementations (up to 3 passes so newly unshadowed
+        # checks such as backend `node --test` also recover) and re-run final verification.
+        if not debug_res["success"] and self.provider.is_llm and baseline_files:
+            for _rec_pass in range(3):
+                err_list = list(validation.get("errors") or [])
+                raw_targets = list(
+                    dict.fromkeys([
+                        *(e.get("file", "") for e in err_list if e.get("file")),
+                        *identify_affected_files(err_list, project_files),
+                    ])
+                )
+                if "backend/tests/health.test.js" in raw_targets:
+                    for be_candidate in ("backend/server.js", "backend/src/routes/api.js", "backend/src/middleware/auth.js"):
+                        if be_candidate in baseline_files and be_candidate not in raw_targets:
+                            raw_targets.append(be_candidate)
+                failing_targets = raw_targets
+                restored: List[str] = []
+                for fp in failing_targets:
+                    if fp in baseline_files and (
+                        file_statuses.get(fp) in {"AI_GENERATED", "AI_REPAIRED", "FAILED"}
+                        or project_files.get(fp) != baseline_files.get(fp)
+                    ):
+                        project_files[fp] = baseline_files[fp]
+                        file_statuses[fp] = "BASELINE_GENERATED"
+                        if fp not in ai_fallback_files:
+                            ai_fallback_files.append(fp)
+                        restored.append(fp)
+                if not restored:
+                    break
+                total_retries += 1
+                yield {
+                    "stage": "debugging",
+                    "agent": "debugging",
+                    "progress": self._calc_progress(tasks, 0.8),
+                    "retry_count": total_retries,
+                    "message": f"[DebuggingAgent] Restored verified baseline for unrepairable file(s) ({', '.join(restored[:3])}) & re-verifying build...",
+                    "tasks": _snapshot(8, "in_progress"),
+                }
+                debug_res = await run_autonomous_debug_loop(
+                    project_id=project_id,
+                    files=project_files,
+                    provider=self.provider,
+                    plan=plan,
+                    spec=spec,
+                    file_statuses=file_statuses,
+                    run_live_build=effective_live_build,
+                    install_deps=effective_install_deps,
+                    max_iterations=0,
+                )
+                project_files = debug_res["files"]
+                file_statuses = debug_res.get("file_statuses") or file_statuses
+                validation = debug_res["validation"]
+                if debug_res["success"]:
+                    break
+
         if not debug_res["success"]:
             _snapshot(7, "failed")
             _snapshot(8, "failed")
@@ -723,7 +951,7 @@ class AgentOrchestrator:
                 "agent": "debugging",
                 "progress": self._calc_progress(tasks),
                 "validation_status": "failed",
-                "build_status": "failed" if run_live_build else "skipped",
+                "build_status": "failed" if effective_live_build else "skipped",
                 "failed_files": [{"file": e.get("file", ""), "error": e.get("error", "")} for e in (validation.get("errors") or [])],
                 "file_statuses": file_statuses,
                 "message": f"Validation/Build failed after autonomous repair: {err_summary}",
@@ -732,7 +960,7 @@ class AgentOrchestrator:
             return
 
         _snapshot(7, "completed")
-        _snapshot(8, "completed" if debug_events else "skipped")
+        _snapshot(8, "completed" if any(d.get("stage") == "debugging" for d in debug_events) else "skipped")
 
         # Update summary + persist structured project memory
         generation_summary = summarize_file_statuses(file_statuses, ai_fallback_failures=ai_fallback_files)
@@ -767,10 +995,10 @@ class AgentOrchestrator:
             "agent": "testing",
             "progress": 96,
             "validation_status": "passed",
-            "build_status": "passed" if (debug_res.get("build") or {}).get("ok") else ("skipped" if not run_live_build else "failed"),
+            "build_status": "passed" if (debug_res.get("build") or {}).get("ok") else ("skipped" if not effective_live_build else "failed"),
             "file_statuses": file_statuses,
             "generation_summary": generation_summary,
-            "message": f"[Workspace] Persisted {len(project_files)} validated files to workspace '{project_id}'{fallback_notice}.",
+            "message": f"[Workspace] Build verified cleanly — persisted {len(project_files)} files to workspace '{project_id}'{fallback_notice}.",
             "tasks": _snapshot(9, "completed"),
         }
 

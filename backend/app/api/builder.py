@@ -151,4 +151,5 @@ async def edit_builder_files(data: BuilderStatelessEditRequest):
         instruction=data.prompt,
         spec=data.specification,
         selected_element=data.selected_element,
+        project_id=data.project_id,
     )
