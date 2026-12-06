@@ -23,6 +23,9 @@ SKIP_READ_DIRS = {
     ".forma",
 }
 
+
+
+
 BLOCKED_PATH_PREFIXES = (".git/", ".git\\", ".forma/", ".forma\\")
 BLOCKED_EXACT_NAMES = {".git", ".env"}
 
